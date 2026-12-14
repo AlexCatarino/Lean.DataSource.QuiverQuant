@@ -78,10 +78,10 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.IsNull(result.IsOther);
         }
 
-        // The downloader leaves csv[1] (fileDate) empty when the filing is on the upload day or its date is unknown
-        [TestCase("20260508,,20260507,S,275,1534,13366,D,D,Jane Doe,CFO,,T,,", TestName = "Reader_EmptyFileDateFallsBackToUploadedDate")]
-        [TestCase("20260508,,20260507,P,150.25,100,500,A,D,CEO,T,T,F,", TestName = "Reader_EmptyFileDateFallsBackToUploadedDateInLegacyRow")]
-        public void Reader_EmptyFileDateFallsBackToUploadedDate(string line)
+        // Rows written before every row carried its filing time left csv[1] (fileDate) empty
+        [TestCase("20260508,,20260507,S,275,1534,13366,D,D,Jane Doe,CFO,,T,,", TestName = "Reader_EmptyFileDateFallsBackToAvailableDate")]
+        [TestCase("20260508,,20260507,P,150.25,100,500,A,D,CEO,T,T,F,", TestName = "Reader_EmptyFileDateFallsBackToAvailableDateInLegacyRow")]
+        public void Reader_EmptyFileDateFallsBackToAvailableDate(string line)
         {
             var symbol = new Symbol(SecurityIdentifier.Parse("AAPL R735QTJ8XC9X"), "AAPL");
             var config = CreateConfig(symbol);
@@ -96,12 +96,12 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void Reader_EmptyDateFallsBackToUploadedMinusOne()
+        public void Reader_EmptyDateFallsBackToAvailableMinusOne()
         {
             var symbol = new Symbol(SecurityIdentifier.Parse("AAPL R735QTJ8XC9X"), "AAPL");
             var config = CreateConfig(symbol);
             var factory = new QuiverInsiderTrading();
-            // csv[2] (Date) is empty — Reader falls back to uploadedDate.AddDays(-1)
+            // csv[2] (Date) is empty — Reader falls back to the available date minus one
             var line = "20260508,,,,,1717,40879,,,Jane Doe,,,,,";
 
             var result = (QuiverInsiderTrading)factory.Reader(config, line, new DateTime(2026, 5, 8), false);

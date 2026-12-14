@@ -160,14 +160,14 @@ namespace QuantConnect.DataSource
 
             // Rows written before the Name column was added have 14 columns and no Name
             var nameOffset = csv.Length > 14 ? 1 : 0;
-            var uploadedDate = Parse.DateTimeExact(csv[0], "yyyyMMdd");
+            var availableDate = Parse.DateTimeExact(csv[0], "yyyyMMdd");
 
             return new QuiverInsiderTrading
             {
-                Time = uploadedDate.AddDays(-1),
+                Time = availableDate.AddDays(-1),
                 Symbol = config.Symbol,
-                FileDate = csv[1].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMddHHmmss")) ?? uploadedDate,
-                Date = csv[2].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMdd")) ?? uploadedDate.AddDays(-1),
+                FileDate = csv[1].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMddHHmmss")) ?? availableDate,
+                Date = csv[2].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMdd")) ?? availableDate.AddDays(-1),
                 TransactionCode = QuiverQuantCsvExtensions.ToTransactionCode(csv[3]),
                 PricePerShare = csv[4].IfNotNullOrEmpty<decimal?>(s => decimal.Parse(s, NumberStyles.Any, CultureInfo.InvariantCulture)),
                 Shares = csv[5].IfNotNullOrEmpty<decimal?>(s => decimal.Parse(s, NumberStyles.Any, CultureInfo.InvariantCulture)),

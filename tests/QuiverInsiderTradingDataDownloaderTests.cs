@@ -96,17 +96,50 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnADayAddsToTheFileTheFirstWrote()
+        public void SecondRunOnADayWritesNothingAndTheNextDayAddsItsTrades()
         {
-            Run("20261212", Trade("Jane Doe", "2026-12-10", "2026-12-10T21:00:00.000", "2026-12-10T21:05:00.000"));
+            string[] trades = [Trade("Jane Doe", "2026-12-10", "2026-12-10T21:00:00.000", "2026-12-10T21:05:00.000")];
+            Run("20261212", trades);
             Publish();
 
-            Run("20261212", Trade("Jane Doe", "2026-12-10", "2026-12-10T21:00:00.000", "2026-12-10T21:05:00.000"),
-                Trade("John Roe", "2026-12-11", "2026-12-11T14:00:00.000", "2026-12-11T14:05:00.000"));
+            // Live may have read the rows dated 20261212 already
+            trades = [.. trades, Trade("John Roe", "2026-12-11", "2026-12-11T14:00:00.000", "2026-12-11T14:05:00.000")];
+            Run("20261212", trades);
+            CollectionAssert.IsEmpty(UniverseFiles());
 
-            var universe = Read(Path.Combine("universe", "20261212.csv"));
-            Assert.AreEqual(2, universe.Length);
-            Assert.IsTrue(universe.Any(x => x.Contains(",Jane Doe,")) && universe.Any(x => x.Contains(",John Roe,")));
+            Run("20261213", trades);
+            var universe = Read(Path.Combine("universe", "20261213.csv"));
+            Assert.AreEqual(1, universe.Length);
+            StringAssert.Contains(",John Roe,", universe[0]);
+        }
+
+        [Test]
+        public void UnmappedTickerIsAddedOnceItMaps()
+        {
+            string[] trades = [Trade("Jane Doe", "2026-12-10", "2026-12-10T21:00:00.000", "2026-12-10T21:05:00.000", "NEWC")];
+            Run("20261212", trades);
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "newc.csv")));
+            Publish();
+
+            AddMapFile("newc", "20261212");
+            Run("20261213", trades);
+
+            Assert.AreEqual(1, Read("newc.csv").Length);
+            StringAssert.Contains(",NEWC,", Read(Path.Combine("universe", "20261213.csv"))[0]);
+        }
+
+        [Test]
+        public void RetryOverAFailedRunsOutputAddsItsTrades()
+        {
+            string[] trades = [Trade("Jane Doe", "2026-12-10", "2026-12-10T21:00:00.000", "2026-12-10T21:05:00.000")];
+            Run("20261212", trades);
+            // The run failed before its universe file was written
+            File.Delete(Path.Combine(_output, "universe", "20261212.csv"));
+
+            Run("20261212", trades);
+
+            Assert.AreEqual(1, Read(Path.Combine("universe", "20261212.csv")).Length);
+            Assert.AreEqual(1, Read("aapl.csv").Length);
         }
 
         [Test]
@@ -120,27 +153,47 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.IsEmpty(UniverseFiles());
         }
 
-        [Test]
-        public void LiveGetsWhatABacktestGetsAndNothingBeforeItWasFetched()
+        [TestCase(true)]
+        [TestCase(false)]
+        public void LiveGetsWhatABacktestGetsAndNothingBeforeItWasFetched(bool universe)
         {
             var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 6, 0, 0));
-            var live = CreateLiveEnumerator(new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
+            var live = CreateLiveEnumerator(universe, new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
             var received = ReadLive(live);
+            string[] trades = [Trade("Jane Doe", "2026-12-10", "2026-12-10T21:00:00.000", "2026-12-10T21:05:00.000")];
 
-            // The day's run at 07:10 UTC, then a second run at 15:00 with a trade filed in between
-            Run("20261212", Trade("Jane Doe", "2026-12-10", "2026-12-10T21:00:00.000", "2026-12-10T21:05:00.000"));
+            // The day's run at 07:10 UTC, a second run at 15:00 with a trade filed in between, then the next day's run
+            Run("20261212", trades);
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 7, 30, 0));
             received.AddRange(ReadLive(live));
-            Run("20261212", Trade("John Roe", "2026-12-11", "2026-12-11T14:00:00.000", "2026-12-11T14:05:00.000"));
+            trades = [.. trades, Trade("John Roe", "2026-12-11", "2026-12-11T14:00:00.000", "2026-12-11T14:05:00.000")];
+            Run("20261212", trades);
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 15, 30, 0));
             received.AddRange(ReadLive(live));
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 12, 1, 0, 0));
-            received.AddRange(ReadLive(live));
+            Run("20261213", trades);
+            Publish();
+            foreach (var time in new[] { new DateTime(2026, 12, 12, 7, 30, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
+            {
+                timeProvider.SetCurrentTimeUtc(time);
+                received.AddRange(ReadLive(live));
+            }
 
-            // Both reach live together at the start of the day after the runs, when a backtest gets them
-            CollectionAssert.AreEqual(new[] { "20261212 00:00: Jane Doe, John Roe" }, received);
+            // Each run's trades reach live at the start of the day after it, as a backtest reading the files gets them
+            CollectionAssert.AreEqual(new[] { "20261212 00:00: Jane Doe", "20261213 00:00: John Roe" }, received);
+            if (universe)
+            {
+                // A backtest reads each day's file
+                var folder = Path.Combine(_root, "data", "alternative", "quiver", "insidertrading", "universe");
+                CollectionAssert.AreEqual(new[] { "20261212.csv", "20261213.csv" }, Directory.GetFiles(folder).Select(Path.GetFileName).OrderBy(x => x));
+            }
+            else
+            {
+                // A backtest reads the whole ticker file, as a reader started now does
+                var backtest = CreateLiveEnumerator(false, new DateTime(2026, 12, 10, 12, 0, 0), new ManualTimeProvider(new DateTime(2026, 12, 13, 1, 0, 0)));
+                CollectionAssert.AreEqual(received, ReadLive(backtest));
+            }
         }
 
         private void Run(string availableDate, params string[] trades)
@@ -153,6 +206,13 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         private void Deliver(string name, params string[] lines) => File.WriteAllLines(Path.Combine(_processed, name), lines);
+
+        private void AddMapFile(string ticker, string listed)
+        {
+            using var zip = ZipFile.Open(Path.Combine(_root, "data", "equity", "usa", "map_files", "map_files_20261201.zip"), ZipArchiveMode.Update);
+            using var writer = new StreamWriter(zip.CreateEntry($"{ticker}.csv").Open());
+            writer.Write($"{listed},{ticker},Q\n20501231,{ticker},Q\n");
+        }
 
         /// <summary>
         /// Moves the run's files where live algorithms and the next run read them
@@ -180,17 +240,21 @@ namespace QuantConnect.DataLibrary.Tests
             return Directory.Exists(universe) ? Directory.GetFiles(universe).Select(Path.GetFileName).OrderBy(x => x).ToArray() : [];
         }
 
-        private static string Trade(string name, string date, string fileDate, string uploaded) => $$"""
-            {"Ticker": "AAPL", "Date": "{{date}}T00:00:00.000", "Name": "{{name}}", "AcquiredDisposedCode": "A",
+        private static string Trade(string name, string date, string fileDate, string uploaded, string ticker = "AAPL") => $$"""
+            {"Ticker": "{{ticker}}", "Date": "{{date}}T00:00:00.000", "Name": "{{name}}", "AcquiredDisposedCode": "A",
              "TransactionCode": "P", "Shares": 100, "PricePerShare": 150.25, "SharesOwnedFollowing": 500,
              "fileDate": "{{fileDate}}", "officerTitle": "CEO", "isDirector": false, "isOfficer": true,
              "isTenPercentOwner": false, "isOther": false, "directOrIndirectOwnership": "D", "uploaded": "{{uploaded}}"}
             """;
 
-        private static IEnumerator<BaseData> CreateLiveEnumerator(DateTime algorithmStart, ITimeProvider timeProvider)
+        /// <summary>
+        /// A live reader of the universe, or of AAPL's ticker file
+        /// </summary>
+        private static IEnumerator<BaseData> CreateLiveEnumerator(bool universe, DateTime algorithmStart, ITimeProvider timeProvider)
         {
-            var symbol = Symbol.Create("QuiverInsiderTradingUniverse", SecurityType.Base, Market.USA);
-            var config = new SubscriptionDataConfig(typeof(QuiverInsiderTradingUniverse), symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var type = universe ? typeof(QuiverInsiderTradingUniverse) : typeof(QuiverInsiderTrading);
+            var symbol = Symbol.Create(universe ? "QuiverInsiderTradingUniverse" : "AAPL", SecurityType.Base, Market.USA);
+            var config = new SubscriptionDataConfig(type, symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
             var security = new Security(symbol, SecurityExchangeHours.AlwaysOpen(TimeZones.Utc), new Cash(Currencies.USD, 0, 1),
                 SymbolProperties.GetDefault(Currencies.USD), ErrorCurrencyConverter.Instance, RegisteredSecurityDataTypesProvider.Null, new SecurityCache());
             var request = new SubscriptionRequest(true, null, security, config, algorithmStart, algorithmStart.AddDays(5));
@@ -198,7 +262,7 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         /// <summary>
-        /// The selections live gets now, each as its end time and the names on its rows
+        /// The data live gets now, each as its end time and the names on its rows
         /// </summary>
         private static List<string> ReadLive(IEnumerator<BaseData> live)
         {
@@ -207,7 +271,7 @@ namespace QuantConnect.DataLibrary.Tests
             {
                 var selection = (BaseDataCollection)live.Current;
                 received.Add($"{selection.EndTime:yyyyMMdd HH:mm}: " +
-                    string.Join(", ", selection.Data.Cast<QuiverInsiderTradingUniverse>().Select(x => x.Name).OrderBy(x => x)));
+                    string.Join(", ", selection.Data.Select(x => x is QuiverInsiderTrading trade ? trade.Name : ((QuiverInsiderTradingUniverse)x).Name).OrderBy(x => x)));
             }
             return received;
         }
