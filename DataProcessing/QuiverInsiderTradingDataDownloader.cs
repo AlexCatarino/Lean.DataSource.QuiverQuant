@@ -40,7 +40,10 @@ namespace QuantConnect.DataProcessing
         private readonly string _destinationFolder;
         private readonly string _universeFolder;
         private readonly string _processedDataDirectory;
+        // The fetched rows of each ticker, without the column of the day they become available
         private readonly Dictionary<string, HashSet<string>> _insiderTradingByTicker = [];
+        // The rows this run adds, by ticker, as written to the ticker files
+        private readonly Dictionary<string, List<string>> _added = [];
 
         private static readonly List<char> _defunctDelimiters = new()
         {
@@ -96,61 +99,7 @@ namespace QuantConnect.DataProcessing
                 {
                     return false;
                 }
-
-                var insiderTradingByDate = JsonConvert.DeserializeObject<List<RawInsiderTrading>>(quiverInsiderTradingData, _jsonSerializerSettings);
-
-                foreach (var insiderTrade in insiderTradingByDate)
-                {
-                    var quiverTicker = insiderTrade.Ticker;
-                    if (quiverTicker == null) continue;
-
-                    if (insiderTrade.Uploaded == null)
-                    {
-                        Log.Trace($"QuiverInsiderTradingDataDownloader.Run(): Skipping row with null Uploaded for ticker {quiverTicker} on {processDate:yyyyMMdd}");
-                        continue;
-                    }
-
-                    if (!TryNormalizeDefunctTicker(quiverTicker, out var tickerList))
-                    {
-                        Log.Error($"QuiverInsiderTradingDataDownloader.Run(): Defunct ticker {quiverTicker} is unable to be parsed. Continuing...");
-                        continue;
-                    }
-
-                    var uploadedDate = insiderTrade.Uploaded.Value.Date;
-                    // Omit fileDate when it is unknown or its calendar day matches uploaded. Reader falls back to uploadedDate,
-                    // preserving the day but dropping intraday precision (acceptable trade-off for storage).
-                    var fileDate = insiderTrade.FileDate == default || insiderTrade.FileDate.Date == uploadedDate
-                        ? string.Empty
-                        : insiderTrade.FileDate.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
-                    var transactionDate = insiderTrade.Date == default
-                        ? string.Empty
-                        : insiderTrade.Date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
-                    var name = SanitizeCsv(insiderTrade.Name);
-                    var officerTitle = SanitizeCsv(insiderTrade.OfficerTitle);
-                    var transactionCode = insiderTrade.TransactionCode.ToCsv();
-                    var ownership = insiderTrade.DirectOrIndirectOwnership.ToCsv();
-                    var acquiredDisposed = insiderTrade.AcquiredDisposedCode.ToCsv();
-
-                    var line = $"{uploadedDate:yyyyMMdd},{fileDate},{transactionDate}," +
-                               $"{transactionCode},{insiderTrade.PricePerShare},{insiderTrade.Shares},{insiderTrade.SharesOwnedFollowing}," +
-                               $"{acquiredDisposed},{ownership},{name},{officerTitle}," +
-                               $"{insiderTrade.IsDirector.ToCsv()},{insiderTrade.IsOfficer.ToCsv()},{insiderTrade.IsTenPercentOwner.ToCsv()},{insiderTrade.IsOther.ToCsv()}";
-
-                    foreach (var rawTicker in tickerList)
-                    {
-                        var ticker = Regex.Replace(rawTicker, @"[^A-Z0-9.]", string.Empty).Trim('.');
-                        if (!Regex.IsMatch(ticker, @"^[A-Z0-9][A-Z0-9.]*[A-Z0-9]$") && !Regex.IsMatch(ticker, @"^[A-Z0-9]$"))
-                        {
-                            Log.Trace($"QuiverInsiderTradingDataDownloader.Run(): Skipping invalid ticker '{rawTicker}' on {processDate:yyyyMMdd}");
-                            continue;
-                        }
-                        if (!_insiderTradingByTicker.TryGetValue(ticker, out var lines))
-                        {
-                            _insiderTradingByTicker[ticker] = lines = [];
-                        }
-                        lines.Add(line);
-                    }
-                }
+                AddFetched(quiverInsiderTradingData, processDate);
             }
             catch (Exception e) when (e is not UnauthorizedAccessException)
             {
@@ -163,10 +112,73 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Writes every accumulated per-ticker batch to disk, merging with any pre-existing file.
+        /// Accumulates per ticker the trades of a live/insiders response.
         /// </summary>
+        /// <param name="quiverInsiderTradingData">The response</param>
+        /// <param name="processDate">The date it was fetched for</param>
+        public void AddFetched(string quiverInsiderTradingData, DateTime processDate)
+        {
+            var insiderTradingByDate = JsonConvert.DeserializeObject<List<RawInsiderTrading>>(quiverInsiderTradingData, _jsonSerializerSettings);
+
+            foreach (var insiderTrade in insiderTradingByDate)
+            {
+                var quiverTicker = insiderTrade.Ticker;
+                if (quiverTicker == null) continue;
+
+                if (insiderTrade.Uploaded == null)
+                {
+                    Log.Trace($"QuiverInsiderTradingDataDownloader.Run(): Skipping row with null Uploaded for ticker {quiverTicker} on {processDate:yyyyMMdd}");
+                    continue;
+                }
+
+                if (!TryNormalizeDefunctTicker(quiverTicker, out var tickerList))
+                {
+                    Log.Error($"QuiverInsiderTradingDataDownloader.Run(): Defunct ticker {quiverTicker} is unable to be parsed. Continuing...");
+                    continue;
+                }
+
+                // The row's first column is the day it becomes available, not the filing day, so the filing time is kept
+                var fileDate = insiderTrade.FileDate == default
+                    ? string.Empty
+                    : insiderTrade.FileDate.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+                var transactionDate = insiderTrade.Date == default
+                    ? string.Empty
+                    : insiderTrade.Date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+                var name = SanitizeCsv(insiderTrade.Name);
+                var officerTitle = SanitizeCsv(insiderTrade.OfficerTitle);
+                var transactionCode = insiderTrade.TransactionCode.ToCsv();
+                var ownership = insiderTrade.DirectOrIndirectOwnership.ToCsv();
+                var acquiredDisposed = insiderTrade.AcquiredDisposedCode.ToCsv();
+
+                var line = $"{fileDate},{transactionDate}," +
+                           $"{transactionCode},{insiderTrade.PricePerShare?.ToStringInvariant()},{insiderTrade.Shares?.ToStringInvariant()},{insiderTrade.SharesOwnedFollowing?.ToStringInvariant()}," +
+                           $"{acquiredDisposed},{ownership},{name},{officerTitle}," +
+                           $"{insiderTrade.IsDirector.ToCsv()},{insiderTrade.IsOfficer.ToCsv()},{insiderTrade.IsTenPercentOwner.ToCsv()},{insiderTrade.IsOther.ToCsv()}";
+
+                foreach (var rawTicker in tickerList)
+                {
+                    var ticker = Regex.Replace(rawTicker, @"[^A-Z0-9.]", string.Empty).Trim('.');
+                    if (!Regex.IsMatch(ticker, @"^[A-Z0-9][A-Z0-9.]*[A-Z0-9]$") && !Regex.IsMatch(ticker, @"^[A-Z0-9]$"))
+                    {
+                        Log.Trace($"QuiverInsiderTradingDataDownloader.Run(): Skipping invalid ticker '{rawTicker}' on {processDate:yyyyMMdd}");
+                        continue;
+                    }
+                    if (!_insiderTradingByTicker.TryGetValue(ticker, out var lines))
+                    {
+                        _insiderTradingByTicker[ticker] = lines = [];
+                    }
+                    lines.Add(line);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Appends the fetched rows that no ticker file holds yet, dated the day they become available.
+        /// </summary>
+        /// <param name="availableDate">The UTC day the rows become available: the day after the run, since live
+        /// reads a day's universe file from its start and drops rows added to a file it read</param>
         /// <returns>True on success</returns>
-        public bool Flush()
+        public bool Flush(DateTime availableDate)
         {
             if (_insiderTradingByTicker.Count == 0)
             {
@@ -179,7 +191,7 @@ namespace QuantConnect.DataProcessing
             {
                 try
                 {
-                    SaveContentToFile(kvp.Key, kvp.Value);
+                    SaveContentToFile(kvp.Key, kvp.Value, availableDate);
                 }
                 catch (Exception e)
                 {
@@ -191,114 +203,113 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Regenerates the universe files keyed by upload date by reading every per-ticker file.
+        /// Writes the rows this run added to the universe file of the day they become available. Earlier files are
+        /// never rewritten: their rows reached live algorithms on their day.
         /// </summary>
-        /// <returns>True if the universe files were regenerated successfully</returns>
-        public bool ProcessUniverse()
+        /// <param name="availableDate">The UTC day the rows become available, as given to <see cref="Flush"/></param>
+        /// <returns>True if the universe file was written or there was nothing to add</returns>
+        public bool ProcessUniverse(DateTime availableDate)
         {
             if (!_canCreateUniverseFiles)
             {
                 Log.Trace("QuiverInsiderTradingDataDownloader.ProcessUniverse(): Map files not available, skipping universe generation");
                 return false;
             }
-
-            var stopwatch = Stopwatch.StartNew();
-            Log.Trace("QuiverInsiderTradingDataDownloader.ProcessUniverse(): Start regenerating universe files by upload date");
+            if (_added.Count == 0)
+            {
+                Log.Trace("QuiverInsiderTradingDataDownloader.ProcessUniverse(): No new rows");
+                return true;
+            }
 
             try
             {
                 var mapFileProvider = new LocalZipMapFileProvider();
                 mapFileProvider.Initialize(new DefaultDataProvider());
 
-                Dictionary<DateTime, HashSet<string>> dataByUploadDate = [];
-
-                void processFile(string filePath)
+                var name = $"{availableDate:yyyyMMdd}.csv";
+                // A second run on a day adds to the file the first one delivered; live has not read it yet
+                var delivered = Path.Combine(_processedDataDirectory, "universe", name);
+                HashSet<string> lines = File.Exists(delivered) ? [.. File.ReadAllLines(delivered).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
+                foreach (var (ticker, rows) in _added)
                 {
-                    var ticker = Path.GetFileNameWithoutExtension(filePath).ToUpperInvariant();
-                    foreach (var line in File.ReadAllLines(filePath))
+                    SecurityIdentifier sid;
+                    try
                     {
-                        var firstComma = line.IndexOf(',');
-                        if (firstComma <= 0) continue;
+                        sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, availableDate);
+                    }
+                    catch (Exception)
+                    {
+                        Log.Error($"QuiverInsiderTradingDataDownloader.ProcessUniverse(): Invalid ticker {ticker} on {availableDate:yyyyMMdd}. Skipping.");
+                        continue;
+                    }
+                    if (sid.Date == SecurityIdentifier.DefaultDate || sid.ToString().Contains(" 2T")) continue;
 
-                        var uploadDateStr = line[..firstComma];
-                        if (!DateTime.TryParseExact(uploadDateStr, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var uploadDate))
-                        {
-                            continue;
-                        }
-                        var rest = line[(firstComma + 1)..];
-
-                        if (!dataByUploadDate.TryGetValue(uploadDate, out var data))
-                        {
-                            dataByUploadDate[uploadDate] = data = [];
-                        }
-
-                        SecurityIdentifier sid;
-                        try
-                        {
-                            sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, uploadDate);
-                        }
-                        catch (Exception)
-                        {
-                            Log.Error($"QuiverInsiderTradingDataDownloader.ProcessUniverse(): Invalid ticker {ticker} on {uploadDate:yyyyMMdd}. Skipping line.");
-                            continue;
-                        }
-
-                        if (sid.Date == SecurityIdentifier.DefaultDate || sid.ToString().Contains(" 2T")) continue;
-
-                        data.Add($"{sid},{ticker},{rest}");
+                    foreach (var row in rows)
+                    {
+                        lines.Add($"{sid},{ticker},{row[(row.IndexOf(',') + 1)..]}");
                     }
                 }
-
-                if (Directory.Exists(_processedDataDirectory))
-                {
-                    Directory.EnumerateFiles(_processedDataDirectory, "*.csv").DoForEach(processFile);
-                }
-                Directory.EnumerateFiles(_destinationFolder, "*.csv").DoForEach(processFile);
-
-                dataByUploadDate.DoForEach(kvp =>
-                {
-                    var filePath = Path.Combine(_universeFolder, $"{kvp.Key:yyyyMMdd}.csv");
-                    File.WriteAllLines(filePath, kvp.Value.OrderBy(x => x));
-                });
+                File.WriteAllLines(Path.Combine(_universeFolder, name), lines.OrderBy(x => x));
             }
             catch (Exception e)
             {
                 Log.Error(e);
                 return false;
             }
-
-            Log.Trace($"QuiverInsiderTradingDataDownloader.ProcessUniverse(): Finished in {stopwatch.Elapsed.ToStringInvariant(null)}");
             return true;
         }
 
         /// <summary>
-        /// Saves per-ticker contents to disk, merging with any pre-existing file.
+        /// Appends to a ticker's file the fetched rows it does not hold yet; the rows it holds keep their day.
         /// </summary>
         /// <param name="name">File name (ticker)</param>
-        /// <param name="contents">Contents to write</param>
-        private void SaveContentToFile(string name, IEnumerable<string> contents)
+        /// <param name="contents">Fetched rows, without the day they become available</param>
+        /// <param name="availableDate">The day the new rows become available</param>
+        private void SaveContentToFile(string name, IEnumerable<string> contents, DateTime availableDate)
         {
+            var ticker = name.ToUpperInvariant();
             name = name.ToLowerInvariant();
             var finalPath = Path.Combine(_destinationFolder, $"{name}.csv");
             var existingPath = Path.Combine(_processedDataDirectory, $"{name}.csv");
 
-            HashSet<string> lines = [.. contents];
+            List<string> lines = [];
             foreach (var path in new[] { existingPath, finalPath })
             {
                 if (File.Exists(path))
                 {
-                    foreach (var line in File.ReadAllLines(path))
-                    {
-                        lines.Add(line);
-                    }
+                    lines.AddRange(File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x)));
                 }
             }
+            var held = lines.Select(Identity).ToHashSet();
 
-            var finalLines = lines
+            var added = contents
+                .Where(x => !held.Contains(Identity($"{availableDate:yyyyMMdd},{x}")))
+                .Select(x => $"{availableDate:yyyyMMdd},{x}")
+                .ToList();
+            if (added.Count == 0)
+            {
+                return;
+            }
+            _added[ticker] = added;
+
+            var finalLines = lines.Distinct().Concat(added)
                 .OrderBy(x => DateTime.ParseExact(x.Split(',')[0], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal))
                 .ToList();
 
             File.WriteAllLines(finalPath, finalLines);
+        }
+
+        /// <summary>
+        /// A trade's row without the day it became available and its filing time, which earlier versions left out
+        /// when the filing was on the upload day
+        /// </summary>
+        private static string Identity(string line)
+        {
+            var columns = line.Split(',');
+            // Rows written before the Name column was added have 14 columns: compare them with an empty Name
+            return columns.Length >= 15
+                ? string.Join(",", columns.Skip(2))
+                : string.Join(",", columns.Skip(2).Take(7).Append(string.Empty).Concat(columns.Skip(9)));
         }
 
         private static string SanitizeCsv(string value)

@@ -126,12 +126,14 @@ namespace QuantConnect.DataProcessing
                                         $"{VendorName} {QuiverInsiderTradingDataDownloader.VendorDataName} data for date: {date:yyyy-MM-dd}");
                                 }
                             }
-                            if (!instance.Flush())
+                            // Rows become available from the start of the next UTC day, the first universe file live has not read
+                            var availableDate = DateTime.UtcNow.Date.AddDays(1);
+                            if (!instance.Flush(availableDate))
                             {
                                 return false;
                             }
-                            instance.ProcessUniverse();
-                            return true;
+                            // Rows a failed universe write leaves out would never be published: earlier files are not rewritten
+                            return instance.ProcessUniverse(availableDate);
                         });
                     break;
                 }
