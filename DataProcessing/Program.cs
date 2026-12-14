@@ -72,11 +72,14 @@ namespace QuantConnect.DataProcessing
                         () => new QuiverGovernmentContractDownloader(),
                         instance =>
                         {
-                            var success = instance.Run(processingDate);
-                            if (!success)
+                            // A window of dates, so a run finds what a skipped or failed run left out
+                            for (var date = processingStartDate < datasetStartDate ? datasetStartDate : processingStartDate; date <= processingDate; date = date.AddDays(1))
                             {
-                                Log.Error($"QuantConnect.DataProcessing.Program.Main(): Failed to download/process " +
-                                    $"{VendorName} {QuiverGovernmentContractDownloader.VendorDataName} data for date: {processingDate:yyyy-MM-dd}");
+                                if (!instance.Run(date))
+                                {
+                                    Log.Error($"QuantConnect.DataProcessing.Program.Main(): Failed to download/process " +
+                                        $"{VendorName} {QuiverGovernmentContractDownloader.VendorDataName} data for date: {date:yyyy-MM-dd}");
+                                }
                             }
                             var today = DateTime.UtcNow.Date;
                             if (!instance.Flush(today))

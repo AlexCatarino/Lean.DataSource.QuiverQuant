@@ -81,7 +81,7 @@ namespace QuantConnect.DataLibrary.Tests
             Deliver("aapl.csv", DeliveredRow);
             Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,Widgets,DOD,1500,20261205");
 
-            Run("20261211", Contract("Widgets", "2026-12-05"), Contract("Gadgets", "2026-12-01"));
+            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"), Contract("Gadgets", "2026-12-01"));
 
             CollectionAssert.AreEqual(new[] { DeliveredRow, "20261212,Gadgets,DOD,1500,20261201" }, Read("aapl.csv"));
             CollectionAssert.AreEqual(new[] { "20261211.csv" }, UniverseFiles());
@@ -89,18 +89,32 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnADayWritesNothingAndTheNextDayAddsItsContracts()
+        public void CatchUpRunOnADayWritesNothingAndTheNextDayAddsItsContracts()
         {
-            Run("20261211", Contract("Widgets", "2026-12-05"));
+            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
             Publish();
 
-            // Live drops rows added to a file it read
-            Run("20261211", Contract("Widgets", "2026-12-05"), Contract("Gadgets", "2026-12-01"));
+            // A catch-up run for a missed date, after the day's own run: live may have read the day's rows
+            Run("20261211", "20261209", Contract("Gadgets", "2026-12-01"));
             CollectionAssert.IsEmpty(UniverseFiles());
 
-            Run("20261212", Contract("Widgets", "2026-12-05"), Contract("Gadgets", "2026-12-01"));
+            // The next day's run fetches that date again inside its window
+            Run("20261212", "20261209", Contract("Gadgets", "2026-12-01"));
             CollectionAssert.AreEqual(new[] { "20261213,Gadgets,DOD,1500,20261201" }, Read("aapl.csv").Skip(1));
             CollectionAssert.AreEqual(new[] { "20261212.csv" }, UniverseFiles());
+        }
+
+        [Test]
+        public void RetryOverAFailedRunsOutputAddsItsContracts()
+        {
+            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
+            // The run failed before its universe file was written
+            File.Delete(Path.Combine(_output, "universe", "20261211.csv"));
+
+            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
+
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Widgets,DOD,1500,20261205" }, Read(Path.Combine("universe", "20261211.csv")));
+            CollectionAssert.AreEqual(new[] { "20261212,Widgets,DOD,1500,20261205" }, Read("aapl.csv"));
         }
 
         [Test]
@@ -108,7 +122,7 @@ namespace QuantConnect.DataLibrary.Tests
         {
             Deliver("aapl.csv", DeliveredRow);
 
-            Run("20261211", Contract("Widgets", "2026-12-05"));
+            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
 
             Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
             CollectionAssert.IsEmpty(UniverseFiles());
@@ -128,23 +142,24 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(new DateTime(2026, 12, 1), universe.ActionDate);
         }
 
-        [Test]
-        public void LiveGetsWhatABacktestGetsAndNothingBeforeItWasFetched()
+        [TestCase(true)]
+        [TestCase(false)]
+        public void LiveGetsWhatABacktestGetsAndNothingBeforeItWasFetched(bool universe)
         {
             var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 6, 0, 0));
-            var live = CreateLiveEnumerator(new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
+            var live = CreateLiveEnumerator(universe, new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
             var received = ReadLive(live);
 
             // The day's run, a second run later that day with another contract, then the next day's run
-            Run("20261211", Contract("Widgets", "2026-12-05"));
+            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 7, 30, 0));
             received.AddRange(ReadLive(live));
-            Run("20261211", Contract("Gadgets", "2026-12-01"));
+            Run("20261211", "20261210", Contract("Gadgets", "2026-12-01"));
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 15, 30, 0));
             received.AddRange(ReadLive(live));
-            Run("20261212", Contract("Gadgets", "2026-12-01"));
+            Run("20261212", "20261210", Contract("Gadgets", "2026-12-01"));
             Publish();
             foreach (var time in new[] { new DateTime(2026, 12, 12, 7, 30, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
             {
@@ -152,18 +167,31 @@ namespace QuantConnect.DataLibrary.Tests
                 received.AddRange(ReadLive(live));
             }
 
-            // Each file's contracts reach live at the end of its day, when a backtest gets them
+            // Each run's contracts reach live at the end of its day, as a backtest reading the files gets them
             CollectionAssert.AreEqual(new[] { "20261212 00:00: Widgets", "20261213 00:00: Gadgets" }, received);
+            if (universe)
+            {
+                // A backtest reads each day's file
+                CollectionAssert.AreEqual(new[] { "20261211.csv", "20261212.csv" },
+                    Directory.GetFiles(Path.Combine(_processed, "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            }
+            else
+            {
+                // A backtest reads the whole ticker file, as a reader started now does
+                var backtest = CreateLiveEnumerator(false, new DateTime(2026, 12, 10, 12, 0, 0), new ManualTimeProvider(new DateTime(2026, 12, 13, 1, 0, 0)));
+                CollectionAssert.AreEqual(received, ReadLive(backtest));
+            }
         }
 
-        private void Run(string today, params string[] contracts)
+        private void Run(string today, string fetchedFor, params string[] contracts)
         {
             using var downloader = new QuiverGovernmentContractDownloader();
-            downloader.AddFetched($"[{string.Join(",", contracts)}]", new DateTime(2026, 12, 10));
-            var date = DateTime.ParseExact(today, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
-            Assert.IsTrue(downloader.Flush(date));
-            Assert.IsTrue(downloader.ProcessUniverse(date));
+            downloader.AddFetched($"[{string.Join(",", contracts)}]", Parse(fetchedFor));
+            Assert.IsTrue(downloader.Flush(Parse(today)));
+            Assert.IsTrue(downloader.ProcessUniverse(Parse(today)));
         }
+
+        private static DateTime Parse(string date) => DateTime.ParseExact(date, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
 
         private void Deliver(string name, params string[] lines) => File.WriteAllLines(Path.Combine(_processed, name), lines);
 
@@ -191,10 +219,14 @@ namespace QuantConnect.DataLibrary.Tests
         private static string Contract(string description, string actionDate) =>
             $$"""{"Ticker": "AAPL", "Description": "{{description}}", "Agency": "DOD", "Amount": 1500, "action_date": "{{actionDate}}"}""";
 
-        private static IEnumerator<BaseData> CreateLiveEnumerator(DateTime algorithmStart, ITimeProvider timeProvider)
+        /// <summary>
+        /// A live reader of the universe, or of AAPL's ticker file
+        /// </summary>
+        private static IEnumerator<BaseData> CreateLiveEnumerator(bool universe, DateTime algorithmStart, ITimeProvider timeProvider)
         {
-            var symbol = Symbol.Create("QuiverGovernmentContractUniverse", SecurityType.Base, Market.USA);
-            var config = new SubscriptionDataConfig(typeof(QuiverGovernmentContractUniverse), symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var type = universe ? typeof(QuiverGovernmentContractUniverse) : typeof(QuiverGovernmentContract);
+            var symbol = Symbol.Create(universe ? "QuiverGovernmentContractUniverse" : "AAPL", SecurityType.Base, Market.USA);
+            var config = new SubscriptionDataConfig(type, symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
             var security = new Security(symbol, SecurityExchangeHours.AlwaysOpen(TimeZones.Utc), new Cash(Currencies.USD, 0, 1),
                 SymbolProperties.GetDefault(Currencies.USD), ErrorCurrencyConverter.Instance, RegisteredSecurityDataTypesProvider.Null, new SecurityCache());
             var request = new SubscriptionRequest(true, null, security, config, algorithmStart, algorithmStart.AddDays(5));
@@ -211,7 +243,7 @@ namespace QuantConnect.DataLibrary.Tests
             {
                 var selection = (BaseDataCollection)live.Current;
                 received.Add($"{selection.EndTime:yyyyMMdd HH:mm}: " +
-                    string.Join(", ", selection.Data.Cast<QuiverGovernmentContractUniverse>().Select(x => x.Description).OrderBy(x => x)));
+                    string.Join(", ", selection.Data.Select(x => x is QuiverGovernmentContract contract ? contract.Description : ((QuiverGovernmentContractUniverse)x).Description).OrderBy(x => x)));
             }
             return received;
         }

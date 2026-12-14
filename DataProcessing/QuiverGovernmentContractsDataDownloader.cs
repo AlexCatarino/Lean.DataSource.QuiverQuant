@@ -41,7 +41,7 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     // The fetched rows of each ticker, without the column of the day they become available
     private readonly Dictionary<string, HashSet<string>> _govContractsByTicker = [];
     // The rows this run adds, by ticker, as written to the ticker files
-    private readonly Dictionary<string, List<string>> _added = [];
+    private readonly Dictionary<string, (SecurityIdentifier Sid, List<string> Rows)> _added = [];
 
     /// <summary>
     /// Creates a new instance of <see cref="QuiverGovernmentContracts"/>
@@ -93,8 +93,6 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
                 AddFetched(quiverGovContractsData, processDate);
             }
 
-            if (_govContractsByTicker.Count == 0) return false;
-
             Log.Trace($@"QuiverGovernmentContractsDataDownloader.Run(): Received data on on {processDate:yyyy-MM-dd}: Last page: {page - 1}");
 
             if (page >= _maximumPagesToFetch)
@@ -136,7 +134,8 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     }
 
     /// <summary>
-    /// Appends the fetched contracts that no ticker file holds yet, available from the end of the run's day.
+    /// Appends the fetched contracts that no delivered ticker file holds yet, available from the end of the run's
+    /// day. A contract whose ticker cannot be mapped is left out, so a later run inside the lookback adds it.
     /// </summary>
     /// <param name="today">The UTC date of the run</param>
     /// <returns>True on success</returns>
@@ -144,13 +143,22 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     {
         if (File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{today:yyyyMMdd}.csv")))
         {
-            // Live drops rows added to a file it read: the next day's run adds them to its own file
+            // Live reads a day's ticker and universe rows once: the next day's run adds these with its own day
             Log.Trace($"QuiverGovernmentContractsDataDownloader.Flush(): {today:yyyyMMdd} is delivered, nothing to add");
             return true;
         }
         try
         {
-            _govContractsByTicker.DoForEach(kvp => SaveContentToFile(kvp.Key, kvp.Value, today.AddDays(1)));
+            foreach (var (ticker, rows) in _govContractsByTicker)
+            {
+                var sid = _generateEquity(ticker, today);
+                if (sid.Date.Year < 1998)
+                {
+                    Log.Trace($"QuiverGovernmentContractsDataDownloader.Flush(): {ticker} is not mapped on {today:yyyyMMdd}, skipping");
+                    continue;
+                }
+                SaveContentToFile(ticker, sid, rows, today.AddDays(1));
+            }
         }
         catch (Exception e)
         {
@@ -174,22 +182,13 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
             return true;
         }
 
-        var universeFolder = Path.Combine(_destinationFolder, "universe");
-        Directory.CreateDirectory(universeFolder);
-
         try
         {
-            HashSet<string> lines = [];
-            foreach (var (ticker, rows) in _added)
-            {
-                var sid = _generateEquity(ticker, today);
-                if (sid.Date.Year < 1998) continue;
-                foreach (var row in rows)
-                {
-                    lines.Add($"{sid},{ticker}{row[row.IndexOf(',')..]}");
-                }
-            }
-            File.WriteAllLines(Path.Combine(universeFolder, $"{today:yyyyMMdd}.csv"), lines.OrderBy(x => x));
+            var universeFolder = Directory.CreateDirectory(Path.Combine(_destinationFolder, "universe")).FullName;
+            var lines = _added
+                .SelectMany(x => x.Value.Rows.Select(row => $"{x.Value.Sid},{x.Key}{row[row.IndexOf(',')..]}"))
+                .OrderBy(x => x);
+            File.WriteAllLines(Path.Combine(universeFolder, $"{today:yyyyMMdd}.csv"), lines);
         }
         catch (Exception e)
         {
@@ -200,25 +199,18 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     }
 
     /// <summary>
-    /// Appends to a ticker's file the fetched contracts it does not hold yet; the rows it holds keep their day.
+    /// Appends to a ticker's delivered file the fetched contracts it does not hold yet; the rows it holds keep their day.
     /// </summary>
-    /// <param name="name">File name (ticker)</param>
+    /// <param name="ticker">The ticker</param>
+    /// <param name="sid">The ticker's security on the run's day</param>
     /// <param name="contents">Fetched rows, without the day they become available</param>
     /// <param name="availableDate">The day the new rows become available</param>
-    private void SaveContentToFile(string name, IEnumerable<string> contents, DateTime availableDate)
+    private void SaveContentToFile(string ticker, SecurityIdentifier sid, IEnumerable<string> contents, DateTime availableDate)
     {
-        var ticker = name.ToUpperInvariant();
-        name = name.ToLowerInvariant();
-        var finalPath = Path.Combine(_destinationFolder, $"{name}.csv");
-
-        List<string> lines = [];
-        foreach (var path in new[] { Path.Combine(_processedDataDirectory, $"{name}.csv"), finalPath })
-        {
-            if (File.Exists(path))
-            {
-                lines.AddRange(File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x)));
-            }
-        }
+        var name = ticker.ToLowerInvariant();
+        // Only delivered rows count: a failed run's output is not published
+        var delivered = Path.Combine(_processedDataDirectory, $"{name}.csv");
+        List<string> lines = File.Exists(delivered) ? [.. File.ReadAllLines(delivered).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
         var held = lines.Select(Identity).ToHashSet();
 
         var added = contents
@@ -229,9 +221,9 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
         {
             return;
         }
-        _added[ticker] = added;
+        _added[ticker] = (sid, added);
 
-        File.WriteAllLines(finalPath, lines.Distinct().Concat(added).OrderBy(x => Parse.DateTimeExact(x[..8], "yyyyMMdd")));
+        File.WriteAllLines(Path.Combine(_destinationFolder, $"{name}.csv"), lines.Concat(added));
     }
 
     /// <summary>
