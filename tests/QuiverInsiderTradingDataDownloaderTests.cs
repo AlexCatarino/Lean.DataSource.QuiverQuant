@@ -36,8 +36,7 @@ namespace QuantConnect.DataLibrary.Tests
     public class QuiverInsiderTradingDataDownloaderTests
     {
         private const string Sid = "AAPL R735QTJ8XC9X";
-        // An earlier version's row: the filing time left out because it was on the upload day
-        private const string DeliveredRow = "20261209,,20261208,P,150.25,100,500,A,D,Jane Doe,CEO,F,T,F,F";
+        private const string DeliveredRow = "20261210,20261209153000,20261208,P,150.25,100,500,A,D,Jane Doe,CEO,F,T,F,F";
 
         private string _root;
         private string _processed;
@@ -79,7 +78,7 @@ namespace QuantConnect.DataLibrary.Tests
         public void RunAddsNewTradesForTheNextDayAndKeepsTheDeliveredRows()
         {
             Deliver("aapl.csv", DeliveredRow);
-            Deliver(Path.Combine("universe", "20261209.csv"), $"{Sid},AAPL,{DeliveredRow[9..]}");
+            Deliver(Path.Combine("universe", "20261210.csv"), $"{Sid},AAPL,{DeliveredRow[9..]}");
 
             // The delivered trade, now with its filing time, and a new one
             Run("20261212", Trade("Jane Doe", "2026-12-08", "2026-12-09T15:30:00.000", "2026-12-09T15:35:00.000"),

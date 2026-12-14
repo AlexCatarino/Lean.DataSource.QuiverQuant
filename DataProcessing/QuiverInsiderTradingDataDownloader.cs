@@ -300,17 +300,9 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// A trade's row without the day it became available and its filing time, which earlier versions left out
-        /// when the filing was on the upload day
+        /// A trade's row without the day it became available
         /// </summary>
-        private static string Identity(string line)
-        {
-            var columns = line.Split(',');
-            // Rows written before the Name column was added have 14 columns: compare them with an empty Name
-            return columns.Length >= 15
-                ? string.Join(",", columns.Skip(2))
-                : string.Join(",", columns.Skip(2).Take(7).Append(string.Empty).Concat(columns.Skip(9)));
-        }
+        private static string Identity(string line) => line[(line.IndexOf(',') + 1)..];
 
         private static string SanitizeCsv(string value)
         {
