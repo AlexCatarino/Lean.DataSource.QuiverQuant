@@ -56,6 +56,11 @@ namespace QuantConnect.DataSource
         public decimal? Amount { get; set; }
 
         /// <summary>
+        /// The date Quiver gives the lobbying record
+        /// </summary>
+        public DateTime Date { get; set; }
+
+        /// <summary>
         /// Time the data became available
         /// </summary>
         public override DateTime EndTime => Time + _period;
@@ -80,7 +85,8 @@ namespace QuantConnect.DataSource
                 Client = csv[1],
                 Issue = csv[2],
                 SpecificIssue = csv[3],
-                Amount = csv[4].IfNotNullOrEmpty<decimal?>(s => decimal.Parse(s, NumberStyles.Any, CultureInfo.InvariantCulture))
+                Amount = csv[4].IfNotNullOrEmpty<decimal?>(s => decimal.Parse(s, NumberStyles.Any, CultureInfo.InvariantCulture)),
+                Date = Parse.DateTimeExact(csv[5], "yyyyMMdd")
             };
         }
 
@@ -98,6 +104,7 @@ namespace QuantConnect.DataSource
                 Issue = Issue,
                 SpecificIssue = SpecificIssue,
                 Amount = Amount,
+                Date = Date,
             };
         }
 

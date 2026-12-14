@@ -89,7 +89,21 @@ namespace QuantConnect.DataProcessing
                     RunDownloader(
                         QuiverLobbyingDataDownloader.VendorDataName,
                         () => new QuiverLobbyingDataDownloader(destinationDirectory, processedDataDirectory),
-                        instance => instance.Run(processingDate));
+                        instance =>
+                        {
+                            if (!instance.Run(processingDate))
+                            {
+                                return false;
+                            }
+                            // Rows become available from the start of the next UTC day, the first universe file live has not read
+                            var availableDate = DateTime.UtcNow.Date.AddDays(1);
+                            if (!instance.Flush(availableDate))
+                            {
+                                return false;
+                            }
+                            // Rows a failed universe write leaves out would never be published: earlier files are not rewritten
+                            return instance.ProcessUniverse(availableDate);
+                        });
                     break;
                 }
 
