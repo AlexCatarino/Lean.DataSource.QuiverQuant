@@ -16,7 +16,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using Newtonsoft.Json;
@@ -60,11 +59,12 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Runs the instance of the object.
+        /// Fetches the lobbying records of a window of dates.
         /// </summary>
-        /// <param name="processDate">date of data to be processed</param>
+        /// <param name="startDate">The first date to fetch</param>
+        /// <param name="processDate">The last date to fetch</param>
         /// <returns>True if process all downloads successfully</returns>
-        public bool Run(DateTime processDate)
+        public bool Run(DateTime startDate, DateTime processDate)
         {
             var stopwatch = Stopwatch.StartNew();
             Log.Trace($"QuiverLobbyingDataDownloader.Run(): Start downloading/processing QuiverQuant Lobbying data");
@@ -78,7 +78,7 @@ namespace QuantConnect.DataProcessing
                     return false;
                 }
 
-                var quiverLobbyingData = HttpRequester($"live/lobbying?date_from={processDate.AddDays(-1):yyyyMMdd}&date_to={processDate:yyyyMMdd}").SynchronouslyAwaitTaskResult();
+                var quiverLobbyingData = HttpRequester($"live/lobbying?date_from={startDate:yyyyMMdd}&date_to={processDate:yyyyMMdd}").SynchronouslyAwaitTaskResult();
                 if (string.IsNullOrWhiteSpace(quiverLobbyingData))
                 {
                     // We've already logged inside HttpRequester
@@ -127,6 +127,12 @@ namespace QuantConnect.DataProcessing
         /// <returns>True on success</returns>
         public bool Flush(DateTime availableDate)
         {
+            if (File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{availableDate:yyyyMMdd}.csv")))
+            {
+                // Live reads a day's ticker and universe rows once: the next day's run adds these with its own day
+                Log.Trace($"QuiverLobbyingDataDownloader.Flush(): {availableDate:yyyyMMdd} is delivered, nothing to add");
+                return true;
+            }
             try
             {
                 // A ticker row ends a day after its first column
@@ -164,10 +170,7 @@ namespace QuantConnect.DataProcessing
                 var mapFileProvider = new LocalZipMapFileProvider();
                 mapFileProvider.Initialize(new DefaultDataProvider());
 
-                var name = $"{availableDate:yyyyMMdd}.csv";
-                // A second run on a day adds to the file the first one delivered; live has not read it yet
-                var delivered = Path.Combine(_processedDataDirectory, "universe", name);
-                HashSet<string> lines = File.Exists(delivered) ? [.. File.ReadAllLines(delivered).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
+                List<string> lines = [];
                 foreach (var (ticker, rows) in _added)
                 {
                     var sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, availableDate);
@@ -176,7 +179,7 @@ namespace QuantConnect.DataProcessing
                         lines.Add($"{sid},{ticker}{row[row.IndexOf(',')..]}");
                     }
                 }
-                File.WriteAllLines(Path.Combine(_universeFolder, name), lines.OrderBy(x => x));
+                File.WriteAllLines(Path.Combine(_universeFolder, $"{availableDate:yyyyMMdd}.csv"), lines.OrderBy(x => x));
             }
             catch (Exception e)
             {
@@ -187,7 +190,7 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Appends to a ticker's file the fetched records it does not hold yet; the rows it holds keep their day.
+        /// Appends to a ticker's delivered file the fetched records it does not hold yet; the rows it holds keep their day.
         /// </summary>
         /// <param name="name">File name (ticker)</param>
         /// <param name="contents">Fetched rows, without their first column</param>
@@ -196,16 +199,9 @@ namespace QuantConnect.DataProcessing
         {
             var ticker = name.ToUpperInvariant();
             name = name.ToLowerInvariant();
-            var finalPath = Path.Combine(_destinationFolder, $"{name}.csv");
-
-            List<string> lines = [];
-            foreach (var path in new[] { Path.Combine(_processedDataDirectory, $"{name}.csv"), finalPath })
-            {
-                if (File.Exists(path))
-                {
-                    lines.AddRange(File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x)));
-                }
-            }
+            // Only delivered rows count: a failed run's output is not published
+            var delivered = Path.Combine(_processedDataDirectory, $"{name}.csv");
+            List<string> lines = File.Exists(delivered) ? [.. File.ReadAllLines(delivered).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
             var held = lines.Select(Identity).ToHashSet();
 
             var added = contents
@@ -218,10 +214,7 @@ namespace QuantConnect.DataProcessing
             }
             _added[ticker] = added;
 
-            var finalLines = lines.Distinct().Concat(added)
-                .OrderBy(x => DateTime.ParseExact(x.Split(',').First(), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal))
-                .ToList();
-            File.WriteAllLines(finalPath, finalLines);
+            File.WriteAllLines(Path.Combine(_destinationFolder, $"{name}.csv"), lines.Concat(added));
         }
 
         /// <summary>

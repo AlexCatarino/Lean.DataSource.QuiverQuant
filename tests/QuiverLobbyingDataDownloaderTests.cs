@@ -88,18 +88,30 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnADayAddsToTheFileTheFirstWrote()
+        public void SecondRunOnADayWritesNothingAndTheNextDayAddsItsRecords()
         {
             Run("20261212", Record("TAX", "2026-12-10"));
             Publish();
 
+            // Live may have read the rows dated 20261212 already
             Run("20261212", Record("TAX", "2026-12-10"), Record("TRD", "2026-12-10"));
+            CollectionAssert.IsEmpty(UniverseFiles());
 
-            CollectionAssert.AreEqual(new[]
-            {
-                $"{Sid},AAPL,Apple Inc,TAX,Tax reform,50000,20261210",
-                $"{Sid},AAPL,Apple Inc,TRD,Tax reform,50000,20261210"
-            }, Read(Path.Combine("universe", "20261212.csv")));
+            Run("20261213", Record("TAX", "2026-12-10"), Record("TRD", "2026-12-10"));
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Apple Inc,TRD,Tax reform,50000,20261210" }, Read(Path.Combine("universe", "20261213.csv")));
+        }
+
+        [Test]
+        public void RetryOverAFailedRunsOutputAddsItsRecords()
+        {
+            Run("20261212", Record("TAX", "2026-12-10"));
+            // The run failed before its universe file was written
+            File.Delete(Path.Combine(_output, "universe", "20261212.csv"));
+
+            Run("20261212", Record("TAX", "2026-12-10"));
+
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Apple Inc,TAX,Tax reform,50000,20261210" }, Read(Path.Combine("universe", "20261212.csv")));
+            CollectionAssert.AreEqual(new[] { "20261211,Apple Inc,TAX,Tax reform,50000,20261210" }, Read("aapl.csv"));
         }
 
         [Test]
@@ -127,14 +139,15 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(new DateTime(2026, 12, 10), universe.Date);
         }
 
-        [Test]
-        public void LiveGetsWhatABacktestGetsAndNothingBeforeItWasFetched()
+        [TestCase(true)]
+        [TestCase(false)]
+        public void LiveGetsWhatABacktestGetsAndNothingBeforeItWasFetched(bool universe)
         {
             var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 6, 0, 0));
-            var live = CreateLiveEnumerator(new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
+            var live = CreateLiveEnumerator(universe, new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
             var received = ReadLive(live);
 
-            // The day's run, then a second run later that day with another record
+            // The day's run, a second run later that day with another record, then the next day's run
             Run("20261212", Record("TAX", "2026-12-10"));
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 7, 30, 0));
@@ -143,11 +156,28 @@ namespace QuantConnect.DataLibrary.Tests
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 15, 30, 0));
             received.AddRange(ReadLive(live));
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 12, 1, 0, 0));
-            received.AddRange(ReadLive(live));
+            Run("20261213", Record("TRD", "2026-12-10"));
+            Publish();
+            foreach (var time in new[] { new DateTime(2026, 12, 12, 7, 30, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
+            {
+                timeProvider.SetCurrentTimeUtc(time);
+                received.AddRange(ReadLive(live));
+            }
 
-            // Both reach live together at the start of the day after the runs, when a backtest gets them
-            CollectionAssert.AreEqual(new[] { "20261212 00:00: TAX, TRD" }, received);
+            // Each run's records reach live at the start of the day after it, as a backtest reading the files gets them
+            CollectionAssert.AreEqual(new[] { "20261212 00:00: TAX", "20261213 00:00: TRD" }, received);
+            if (universe)
+            {
+                // A backtest reads each day's file
+                var folder = Path.Combine(_root, "data", "alternative", "quiver", "lobbying", "universe");
+                CollectionAssert.AreEqual(new[] { "20261212.csv", "20261213.csv" }, Directory.GetFiles(folder).Select(Path.GetFileName).OrderBy(x => x));
+            }
+            else
+            {
+                // A backtest reads the whole ticker file, as a reader started now does
+                var backtest = CreateLiveEnumerator(false, new DateTime(2026, 12, 10, 12, 0, 0), new ManualTimeProvider(new DateTime(2026, 12, 13, 1, 0, 0)));
+                CollectionAssert.AreEqual(received, ReadLive(backtest));
+            }
         }
 
         private void Run(string availableDate, params string[] records)
@@ -190,10 +220,14 @@ namespace QuantConnect.DataLibrary.Tests
         private static string Record(string issue, string date) =>
             $$"""{"Ticker": "AAPL", "Date": "{{date}}", "Client": "Apple Inc", "Issue": "{{issue}}", "SpecificIssue": "Tax reform", "Amount": 50000}""";
 
-        private static IEnumerator<BaseData> CreateLiveEnumerator(DateTime algorithmStart, ITimeProvider timeProvider)
+        /// <summary>
+        /// A live reader of the universe, or of AAPL's ticker file
+        /// </summary>
+        private static IEnumerator<BaseData> CreateLiveEnumerator(bool universe, DateTime algorithmStart, ITimeProvider timeProvider)
         {
-            var symbol = Symbol.Create("QuiverLobbyingUniverse", SecurityType.Base, Market.USA);
-            var config = new SubscriptionDataConfig(typeof(QuiverLobbyingUniverse), symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var type = universe ? typeof(QuiverLobbyingUniverse) : typeof(QuiverLobbyings);
+            var symbol = Symbol.Create(universe ? "QuiverLobbyingUniverse" : "AAPL", SecurityType.Base, Market.USA);
+            var config = new SubscriptionDataConfig(type, symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
             var security = new Security(symbol, SecurityExchangeHours.AlwaysOpen(TimeZones.Utc), new Cash(Currencies.USD, 0, 1),
                 SymbolProperties.GetDefault(Currencies.USD), ErrorCurrencyConverter.Instance, RegisteredSecurityDataTypesProvider.Null, new SecurityCache());
             var request = new SubscriptionRequest(true, null, security, config, algorithmStart, algorithmStart.AddDays(5));
@@ -210,7 +244,7 @@ namespace QuantConnect.DataLibrary.Tests
             {
                 var selection = (BaseDataCollection)live.Current;
                 received.Add($"{selection.EndTime:yyyyMMdd HH:mm}: " +
-                    string.Join(", ", selection.Data.Cast<QuiverLobbyingUniverse>().Select(x => x.Issue).OrderBy(x => x)));
+                    string.Join(", ", selection.Data.Select(x => x is QuiverLobbying record ? record.Issue : ((QuiverLobbyingUniverse)x).Issue).OrderBy(x => x)));
             }
             return received;
         }

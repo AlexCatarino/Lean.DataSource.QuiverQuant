@@ -91,7 +91,8 @@ namespace QuantConnect.DataProcessing
                         () => new QuiverLobbyingDataDownloader(destinationDirectory, processedDataDirectory),
                         instance =>
                         {
-                            if (!instance.Run(processingDate))
+                            // A window of dates, so a run finds what a skipped or failed run left out
+                            if (!instance.Run(processingStartDate, processingDate))
                             {
                                 return false;
                             }
