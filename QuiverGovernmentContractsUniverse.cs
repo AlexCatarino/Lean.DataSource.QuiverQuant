@@ -99,8 +99,7 @@ namespace QuantConnect.DataSource
                 Description = csv[2],
                 Agency = csv[3],
                 Amount = amount,
-                // Rows written before the action date column was added are filed under it
-                ActionDate = csv.Length > 5 ? Parse.DateTimeExact(csv[5], "yyyyMMdd") : date,
+                ActionDate = Parse.DateTimeExact(csv[5], "yyyyMMdd"),
 
                 Symbol = new Symbol(SecurityIdentifier.Parse(csv[0]), csv[1]),
                 Time = date,

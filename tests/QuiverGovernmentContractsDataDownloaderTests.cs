@@ -35,8 +35,7 @@ namespace QuantConnect.DataLibrary.Tests
     public class QuiverGovernmentContractsDataDownloaderTests
     {
         private const string Sid = "AAPL R735QTJ8XC9X";
-        // An earlier version's row: the action date in place of the day it became available
-        private const string DeliveredRow = "20261205,Widgets,DOD,1500";
+        private const string DeliveredRow = "20261208,Widgets,DOD,1500,20261205";
 
         private string _root;
         private string _processed;
@@ -80,7 +79,7 @@ namespace QuantConnect.DataLibrary.Tests
         public void RunFilesNewContractsUnderItsDayAndKeepsTheDeliveredRows()
         {
             Deliver("aapl.csv", DeliveredRow);
-            Deliver(Path.Combine("universe", "20261205.csv"), $"{Sid},AAPL,Widgets,DOD,1500");
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,Widgets,DOD,1500,20261205");
 
             Run("20261211", Contract("Widgets", "2026-12-05"), Contract("Gadgets", "2026-12-01"));
 
@@ -90,13 +89,16 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnADayWritesTomorrowsFile()
+        public void SecondRunOnADayWritesNothingAndTheNextDayAddsItsContracts()
         {
             Run("20261211", Contract("Widgets", "2026-12-05"));
             Publish();
 
+            // Live drops rows added to a file it read
             Run("20261211", Contract("Widgets", "2026-12-05"), Contract("Gadgets", "2026-12-01"));
+            CollectionAssert.IsEmpty(UniverseFiles());
 
+            Run("20261212", Contract("Widgets", "2026-12-05"), Contract("Gadgets", "2026-12-01"));
             CollectionAssert.AreEqual(new[] { "20261213,Gadgets,DOD,1500,20261201" }, Read("aapl.csv").Skip(1));
             CollectionAssert.AreEqual(new[] { "20261212.csv" }, UniverseFiles());
         }
@@ -118,12 +120,10 @@ namespace QuantConnect.DataLibrary.Tests
             var config = new SubscriptionDataConfig(typeof(QuiverGovernmentContract), Symbol.Create("AAPL", SecurityType.Base, Market.USA),
                 Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
             var contract = (QuiverGovernmentContract)new QuiverGovernmentContract().Reader(config, "20261212,Gadgets,DOD,1500,20261201", new DateTime(2026, 12, 12), false);
-            var legacy = (QuiverGovernmentContract)new QuiverGovernmentContract().Reader(config, DeliveredRow, new DateTime(2026, 12, 5), false);
             var universe = (QuiverGovernmentContractUniverse)new QuiverGovernmentContractUniverse().Reader(null, $"{Sid},AAPL,Gadgets,DOD,1500,20261201", new DateTime(2026, 12, 11), false);
 
             Assert.AreEqual(new DateTime(2026, 12, 12), contract.EndTime);
             Assert.AreEqual(new DateTime(2026, 12, 1), contract.ActionDate);
-            Assert.AreEqual(new DateTime(2026, 12, 5), legacy.ActionDate);
             Assert.AreEqual(new DateTime(2026, 12, 12), universe.EndTime);
             Assert.AreEqual(new DateTime(2026, 12, 1), universe.ActionDate);
         }
@@ -135,14 +135,18 @@ namespace QuantConnect.DataLibrary.Tests
             var live = CreateLiveEnumerator(new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
             var received = ReadLive(live);
 
-            // The day's run, then a second run later that day with another contract
+            // The day's run, a second run later that day with another contract, then the next day's run
             Run("20261211", Contract("Widgets", "2026-12-05"));
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 7, 30, 0));
             received.AddRange(ReadLive(live));
             Run("20261211", Contract("Gadgets", "2026-12-01"));
             Publish();
-            foreach (var time in new[] { new DateTime(2026, 12, 11, 15, 30, 0), new DateTime(2026, 12, 12, 1, 0, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 15, 30, 0));
+            received.AddRange(ReadLive(live));
+            Run("20261212", Contract("Gadgets", "2026-12-01"));
+            Publish();
+            foreach (var time in new[] { new DateTime(2026, 12, 12, 7, 30, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
             {
                 timeProvider.SetCurrentTimeUtc(time);
                 received.AddRange(ReadLive(live));

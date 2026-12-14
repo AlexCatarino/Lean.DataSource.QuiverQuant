@@ -136,17 +136,21 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     }
 
     /// <summary>
-    /// Appends the fetched contracts that no ticker file holds yet, available from the end of the day of their
-    /// universe file.
+    /// Appends the fetched contracts that no ticker file holds yet, available from the end of the run's day.
     /// </summary>
     /// <param name="today">The UTC date of the run</param>
     /// <returns>True on success</returns>
     public bool Flush(DateTime today)
     {
-        var availableDate = UniverseDate(today).AddDays(1);
+        if (File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{today:yyyyMMdd}.csv")))
+        {
+            // Live drops rows added to a file it read: the next day's run adds them to its own file
+            Log.Trace($"QuiverGovernmentContractsDataDownloader.Flush(): {today:yyyyMMdd} is delivered, nothing to add");
+            return true;
+        }
         try
         {
-            _govContractsByTicker.DoForEach(kvp => SaveContentToFile(kvp.Key, kvp.Value, availableDate));
+            _govContractsByTicker.DoForEach(kvp => SaveContentToFile(kvp.Key, kvp.Value, today.AddDays(1)));
         }
         catch (Exception e)
         {
@@ -157,8 +161,8 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     }
 
     /// <summary>
-    /// Writes the contracts this run added to one universe file. Earlier files are never rewritten: their rows
-    /// reached live algorithms on their day.
+    /// Writes the contracts this run added to the universe file of its day. Earlier files are never rewritten:
+    /// their rows reached live algorithms on their day.
     /// </summary>
     /// <param name="today">The UTC date of the run, as given to <see cref="Flush"/></param>
     /// <returns>True if the universe file was written or there was nothing to add</returns>
@@ -173,23 +177,19 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
         var universeFolder = Path.Combine(_destinationFolder, "universe");
         Directory.CreateDirectory(universeFolder);
 
-        var date = UniverseDate(today);
-        var name = $"{date:yyyyMMdd}.csv";
         try
         {
-            // A second run on a day adds to the file the first one delivered; live has not read it yet
-            var delivered = Path.Combine(_processedDataDirectory, "universe", name);
-            HashSet<string> lines = File.Exists(delivered) ? [.. File.ReadAllLines(delivered).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
+            HashSet<string> lines = [];
             foreach (var (ticker, rows) in _added)
             {
-                var sid = _generateEquity(ticker, date);
+                var sid = _generateEquity(ticker, today);
                 if (sid.Date.Year < 1998) continue;
                 foreach (var row in rows)
                 {
                     lines.Add($"{sid},{ticker}{row[row.IndexOf(',')..]}");
                 }
             }
-            File.WriteAllLines(Path.Combine(universeFolder, name), lines.OrderBy(x => x));
+            File.WriteAllLines(Path.Combine(universeFolder, $"{today:yyyyMMdd}.csv"), lines.OrderBy(x => x));
         }
         catch (Exception e)
         {
@@ -197,15 +197,6 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
             return false;
         }
         return true;
-    }
-
-    /// <summary>
-    /// The universe file a run writes: the run's own day, which live reads until its end, unless a run that day
-    /// already delivered it and live may have read it; then the next day.
-    /// </summary>
-    private DateTime UniverseDate(DateTime today)
-    {
-        return File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{today:yyyyMMdd}.csv")) ? today.AddDays(1) : today;
     }
 
     /// <summary>
@@ -244,15 +235,9 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     }
 
     /// <summary>
-    /// A contract's row without the day it became available. Earlier versions wrote the action date in its place.
+    /// A contract's row without the day it became available
     /// </summary>
-    private static string Identity(string line)
-    {
-        var columns = line.Split(',');
-        return columns.Length > 4
-            ? string.Join(",", columns.Skip(1))
-            : string.Join(",", columns.Skip(1).Append(columns[0]));
-    }
+    private static string Identity(string line) => line[(line.IndexOf(',') + 1)..];
 
     private class RawGovernmentContract
     {

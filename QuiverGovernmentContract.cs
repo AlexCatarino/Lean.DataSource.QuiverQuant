@@ -98,8 +98,7 @@ namespace QuantConnect.DataSource
                 Description = csv[1],
                 Agency = csv[2],
                 Amount = Parse.Decimal(csv[3]),
-                // Rows written before the action date column was added carry it in the first column
-                ActionDate = Parse.DateTimeExact(csv.Length > 4 ? csv[4] : csv[0], "yyyyMMdd"),
+                ActionDate = Parse.DateTimeExact(csv[4], "yyyyMMdd"),
                 Time = parsedDate,
             };
         }
