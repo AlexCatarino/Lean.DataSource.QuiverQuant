@@ -16,7 +16,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using Newtonsoft.Json;
@@ -39,6 +38,10 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     private readonly string _destinationFolder;
     private readonly string _processedDataDirectory;
     private readonly Func<string, DateTime, SecurityIdentifier> _generateEquity;
+    // The fetched rows of each ticker, without the column of the day they become available
+    private readonly Dictionary<string, HashSet<string>> _govContractsByTicker = [];
+    // The rows this run adds, by ticker, as written to the ticker files
+    private readonly Dictionary<string, List<string>> _added = [];
 
     /// <summary>
     /// Creates a new instance of <see cref="QuiverGovernmentContracts"/>
@@ -68,20 +71,17 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     }
 
     /// <summary>
-    /// Runs the instance of the object with given date.
+    /// Fetches a day of government contracts and accumulates them per ticker in memory.
     /// </summary>
-    /// <param name="processDate">The date of data to be fetched and processed</param>
-    /// <returns>True if process all downloads successfully</returns>
+    /// <param name="processDate">The date of data to be fetched</param>
+    /// <returns>True if every page of the day was fetched</returns>
     public bool Run(DateTime processDate)
     {
         var stopwatch = Stopwatch.StartNew();
         Log.Trace($"QuiverGovernmentContractsDataDownloader.Run(): Start downloading/processing QuiverQuant GovernmentContracts data");
 
-        var today = DateTime.UtcNow.Date;
         try
         {
-            List<RawGovernmentContract> govContractsByDate = [];
-
             var page = 0;
             while (page++ < _maximumPagesToFetch)
             {
@@ -90,33 +90,13 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
                 {
                     break;
                 }
-                govContractsByDate.AddRange(JsonConvert.DeserializeObject<List<RawGovernmentContract>>(quiverGovContractsData, _jsonSerializerSettings));
+                AddFetched(quiverGovContractsData, processDate);
             }
 
-            if (govContractsByDate.IsNullOrEmpty()) return false;
+            if (_govContractsByTicker.Count == 0) return false;
 
             Log.Trace($@"QuiverGovernmentContractsDataDownloader.Run(): Received data on on {processDate:yyyy-MM-dd}: Last page: {page - 1}");
 
-            Dictionary<string, List<string>> govContractsByTicker = [];
-
-            foreach (var govContract in govContractsByDate)
-            {
-                var ticker = govContract.Ticker.ToUpperInvariant();
-
-                if (!govContractsByTicker.TryGetValue(ticker, out var _))
-                {
-                    govContractsByTicker.Add(ticker, []);
-                }
-
-                var description = govContract.Description == null ? null : govContract.Description.Replace(",", ";").Replace("\n", " ");
-                var curRow = $"{description},{govContract.Agency},{govContract.Amount}";
-                var actionDate = govContract.ActionDate == DateTime.MinValue ? processDate : govContract.ActionDate;
-
-                govContractsByTicker[ticker].Add($"{actionDate:yyyyMMdd},{curRow}");
-            }
-
-            govContractsByTicker.DoForEach(kvp => SaveContentToFile(_destinationFolder, kvp.Key, kvp.Value));
-            
             if (page >= _maximumPagesToFetch)
             {
                 Log.Trace($"QuiverGovernmentContractsDataDownloader.Run(): Reached maximum pages to fetch {_maximumPagesToFetch} for date {processDate:yyyy-MM-dd}. There may be more data available.");
@@ -133,75 +113,145 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
         return true;
     }
 
-    public bool ProcessUniverse()
+    /// <summary>
+    /// Accumulates per ticker the contracts of a live/govcontractsall page.
+    /// </summary>
+    /// <param name="quiverGovContractsData">The page</param>
+    /// <param name="processDate">The date it was fetched for, the action date of contracts without one</param>
+    public void AddFetched(string quiverGovContractsData, DateTime processDate)
     {
-        var universeFolder = Path.Combine(_destinationFolder, "universe");
-        Directory.CreateDirectory(universeFolder);
-
-        Dictionary<DateTime, HashSet<string>> dataBydate = [];
-
-        void processFile(string filePath)
+        foreach (var govContract in JsonConvert.DeserializeObject<List<RawGovernmentContract>>(quiverGovContractsData, _jsonSerializerSettings))
         {
-            var ticker = Path.GetFileNameWithoutExtension(filePath).ToUpperInvariant();
-            foreach (var line in File.ReadAllLines(filePath))
+            var ticker = govContract.Ticker.ToUpperInvariant();
+            if (!_govContractsByTicker.TryGetValue(ticker, out var lines))
             {
-                var index = line.IndexOf(',');
-                if (index <= 0) continue;
-                var actionDate = DateTime.ParseExact(line[..index], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal);
-                if (!dataBydate.TryGetValue(actionDate, out var data))
-                {
-                    dataBydate[actionDate] = data = [];
-                }
-                var sid = _generateEquity(ticker, actionDate);
-                if (sid.Date.Year < 1998) continue;
-                data.Add($"{sid},{ticker}{line[index..]}");
+                _govContractsByTicker[ticker] = lines = [];
             }
+
+            var description = govContract.Description?.Replace(",", ";").Replace("\n", " ");
+            var actionDate = govContract.ActionDate == DateTime.MinValue ? processDate : govContract.ActionDate;
+            // The row's first column is the day it becomes available, so the action date is kept as the last one
+            lines.Add($"{description},{govContract.Agency},{govContract.Amount.ToStringInvariant()},{actionDate:yyyyMMdd}");
         }
+    }
 
-        if (Directory.Exists(_processedDataDirectory))
+    /// <summary>
+    /// Appends the fetched contracts that no ticker file holds yet, available from the end of the day of their
+    /// universe file.
+    /// </summary>
+    /// <param name="today">The UTC date of the run</param>
+    /// <returns>True on success</returns>
+    public bool Flush(DateTime today)
+    {
+        var availableDate = UniverseDate(today).AddDays(1);
+        try
         {
-            Directory.EnumerateFiles(_processedDataDirectory, "*.csv").DoForEach(processFile);
+            _govContractsByTicker.DoForEach(kvp => SaveContentToFile(kvp.Key, kvp.Value, availableDate));
         }
-        Directory.EnumerateFiles(_destinationFolder, "*.csv").DoForEach(processFile);
-
-        dataBydate.DoForEach((kvp) =>
+        catch (Exception e)
         {
-            var filePath = Path.Combine(universeFolder, $"{kvp.Key:yyyyMMdd}.csv");
-            File.WriteAllLines(filePath, kvp.Value.OrderBy(x => x));
-        });
-
+            Log.Error(e);
+            return false;
+        }
         return true;
     }
 
     /// <summary>
-    /// Saves contents to disk, deleting existing zip files
+    /// Writes the contracts this run added to one universe file. Earlier files are never rewritten: their rows
+    /// reached live algorithms on their day.
     /// </summary>
-    /// <param name="destinationFolder">Final destination of the data</param>
-    /// <param name="name">file name</param>
-    /// <param name="contents">Contents to write</param>
-    private void SaveContentToFile(string destinationFolder, string name, IEnumerable<string> contents)
+    /// <param name="today">The UTC date of the run, as given to <see cref="Flush"/></param>
+    /// <returns>True if the universe file was written or there was nothing to add</returns>
+    public bool ProcessUniverse(DateTime today)
     {
-        name = name.ToLowerInvariant();
-        var finalPath = Path.Combine(destinationFolder, $"{name}.csv");
-        var filePath = Path.Combine(_processedDataDirectory, $"{name}.csv");
-        
-        var finalFileExists = File.Exists(filePath);
-        if (!finalFileExists)
+        if (_added.Count == 0)
         {
-            filePath = finalPath;
-            finalFileExists = File.Exists(filePath);
+            Log.Trace("QuiverGovernmentContractsDataDownloader.ProcessUniverse(): No new rows");
+            return true;
         }
 
-        var lines = new HashSet<string>(contents);
-        if (finalFileExists)
+        var universeFolder = Path.Combine(_destinationFolder, "universe");
+        Directory.CreateDirectory(universeFolder);
+
+        var date = UniverseDate(today);
+        var name = $"{date:yyyyMMdd}.csv";
+        try
         {
-            foreach (var line in File.ReadAllLines(filePath))
+            // A second run on a day adds to the file the first one delivered; live has not read it yet
+            var delivered = Path.Combine(_processedDataDirectory, "universe", name);
+            HashSet<string> lines = File.Exists(delivered) ? [.. File.ReadAllLines(delivered).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
+            foreach (var (ticker, rows) in _added)
             {
-                lines.Add(line);
+                var sid = _generateEquity(ticker, date);
+                if (sid.Date.Year < 1998) continue;
+                foreach (var row in rows)
+                {
+                    lines.Add($"{sid},{ticker}{row[row.IndexOf(',')..]}");
+                }
+            }
+            File.WriteAllLines(Path.Combine(universeFolder, name), lines.OrderBy(x => x));
+        }
+        catch (Exception e)
+        {
+            Log.Error(e);
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The universe file a run writes: the run's own day, which live reads until its end, unless a run that day
+    /// already delivered it and live may have read it; then the next day.
+    /// </summary>
+    private DateTime UniverseDate(DateTime today)
+    {
+        return File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{today:yyyyMMdd}.csv")) ? today.AddDays(1) : today;
+    }
+
+    /// <summary>
+    /// Appends to a ticker's file the fetched contracts it does not hold yet; the rows it holds keep their day.
+    /// </summary>
+    /// <param name="name">File name (ticker)</param>
+    /// <param name="contents">Fetched rows, without the day they become available</param>
+    /// <param name="availableDate">The day the new rows become available</param>
+    private void SaveContentToFile(string name, IEnumerable<string> contents, DateTime availableDate)
+    {
+        var ticker = name.ToUpperInvariant();
+        name = name.ToLowerInvariant();
+        var finalPath = Path.Combine(_destinationFolder, $"{name}.csv");
+
+        List<string> lines = [];
+        foreach (var path in new[] { Path.Combine(_processedDataDirectory, $"{name}.csv"), finalPath })
+        {
+            if (File.Exists(path))
+            {
+                lines.AddRange(File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x)));
             }
         }
+        var held = lines.Select(Identity).ToHashSet();
 
-        File.WriteAllLines(finalPath, lines.OrderBy(x => Parse.DateTimeExact(x[..8], "yyyyMMdd")));
+        var added = contents
+            .Select(x => $"{availableDate:yyyyMMdd},{x}")
+            .Where(x => !held.Contains(Identity(x)))
+            .ToList();
+        if (added.Count == 0)
+        {
+            return;
+        }
+        _added[ticker] = added;
+
+        File.WriteAllLines(finalPath, lines.Distinct().Concat(added).OrderBy(x => Parse.DateTimeExact(x[..8], "yyyyMMdd")));
+    }
+
+    /// <summary>
+    /// A contract's row without the day it became available. Earlier versions wrote the action date in its place.
+    /// </summary>
+    private static string Identity(string line)
+    {
+        var columns = line.Split(',');
+        return columns.Length > 4
+            ? string.Join(",", columns.Skip(1))
+            : string.Join(",", columns.Skip(1).Append(columns[0]));
     }
 
     private class RawGovernmentContract

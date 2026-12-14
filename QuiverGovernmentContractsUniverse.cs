@@ -48,6 +48,11 @@ namespace QuantConnect.DataSource
         public decimal? Amount { get; set; }
 
         /// <summary>
+        /// Date of the contract action
+        /// </summary>
+        public DateTime ActionDate { get; set; }
+
+        /// <summary>
         /// Time the data became available
         /// </summary>
         public override DateTime EndTime => Time + Period;
@@ -94,6 +99,8 @@ namespace QuantConnect.DataSource
                 Description = csv[2],
                 Agency = csv[3],
                 Amount = amount,
+                // Rows written before the action date column was added are filed under it
+                ActionDate = csv.Length > 5 ? Parse.DateTimeExact(csv[5], "yyyyMMdd") : date,
 
                 Symbol = new Symbol(SecurityIdentifier.Parse(csv[0]), csv[1]),
                 Time = date,
@@ -119,7 +126,8 @@ namespace QuantConnect.DataSource
             var niceString = Data.OfType<QuiverGovernmentContractUniverse>().Select(data => $"({Symbol}) :: " +
                 $"Description: {data.Description} " +
                 $"Agency: {data.Agency} " +
-                $"Amount: {data.Amount}");
+                $"Amount: {data.Amount} " +
+                $"ActionDate: {data.ActionDate:yyyyMMdd}");
             return $"{Time}: [{string.Join(",", niceString)}]";
         }
 
@@ -139,6 +147,7 @@ namespace QuantConnect.DataSource
                 Description = Description,
                 Agency = Agency,
                 Amount = Amount,
+                ActionDate = ActionDate,
             };
         }
 

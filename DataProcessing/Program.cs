@@ -78,8 +78,13 @@ namespace QuantConnect.DataProcessing
                                 Log.Error($"QuantConnect.DataProcessing.Program.Main(): Failed to download/process " +
                                     $"{VendorName} {QuiverGovernmentContractDownloader.VendorDataName} data for date: {processingDate:yyyy-MM-dd}");
                             }
-                            instance.ProcessUniverse();
-                            return true;
+                            var today = DateTime.UtcNow.Date;
+                            if (!instance.Flush(today))
+                            {
+                                return false;
+                            }
+                            // Rows a failed universe write leaves out would never be published: earlier files are not rewritten
+                            return instance.ProcessUniverse(today);
                         });
                     break;
                 }
