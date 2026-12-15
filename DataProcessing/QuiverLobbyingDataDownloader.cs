@@ -43,6 +43,12 @@ namespace QuantConnect.DataProcessing
         private readonly Dictionary<string, List<string>> _added = [];
 
         /// <summary>
+        /// The fewest days a run fetches back from its processing date, whatever the configuration: a run that is
+        /// skipped or fails leaves its rows to a later run, which finds them only when its window reaches their day
+        /// </summary>
+        public const int MinimumLookbackDays = 7;
+
+        /// <summary>
         /// Creates a new instance of <see cref="QuiverLobbying"/>
         /// </summary>
         /// <param name="destinationFolder">The folder where the data will be saved</param>
@@ -56,6 +62,19 @@ namespace QuantConnect.DataProcessing
             _processedDataDirectory = Path.Combine(processedDataDirectory, VendorName, VendorDataName);
 
             Directory.CreateDirectory(_universeFolder);
+        }
+
+        /// <summary>
+        /// The days a run fetches for a processing date, one request each
+        /// </summary>
+        /// <param name="processingDate">The last day to fetch</param>
+        /// <param name="lookbackDays">The configured days to fetch before it</param>
+        public static IEnumerable<DateTime> FetchDates(DateTime processingDate, int lookbackDays)
+        {
+            for (var date = processingDate.AddDays(-Math.Max(lookbackDays, MinimumLookbackDays)); date <= processingDate; date = date.AddDays(1))
+            {
+                yield return date;
+            }
         }
 
         /// <summary>
@@ -131,9 +150,11 @@ namespace QuantConnect.DataProcessing
             var date = availableDate.AddDays(-1);
             // Only delivered rows count: a failed run's output is not published
             var delivered = _lobbyingByTicker.Keys.ToDictionary(x => x, x => ReadDelivered(Path.Combine(_processedDataDirectory, $"{x.ToLowerInvariant()}.csv")));
-            if (delivered.Values.Any(lines => lines.Any(x => x.StartsWith($"{date:yyyyMMdd},"))))
+            var universeDate = UniverseDate(availableDate);
+            if (delivered.Values.Any(lines => lines.Any(x => x.StartsWith($"{date:yyyyMMdd},"))) ||
+                universeDate == availableDate && File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{universeDate:yyyyMMdd}.csv")))
             {
-                // Live reads a ticker's rows of a day once: the next day's run adds these with its own day
+                // Live reads a ticker's rows of a day, and a universe file, once: a later run in the window adds these
                 Log.Trace($"QuiverLobbyingDataDownloader.Flush(): {availableDate:yyyyMMdd} is delivered, nothing to add");
                 return true;
             }
@@ -177,7 +198,7 @@ namespace QuantConnect.DataProcessing
                 mapFileProvider.Initialize(new DefaultDataProvider());
 
                 var name = $"{UniverseDate(availableDate):yyyyMMdd}.csv";
-                // A weekend day's run adds to the Monday file an earlier run delivered; live has not read it yet
+                // A Friday or Saturday run adds to the Monday file an earlier run delivered; live has not read it yet
                 var lines = ReadDelivered(Path.Combine(_processedDataDirectory, "universe", name));
                 foreach (var (ticker, rows) in _added)
                 {

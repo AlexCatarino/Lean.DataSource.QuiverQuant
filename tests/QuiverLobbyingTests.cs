@@ -55,6 +55,17 @@ namespace QuantConnect.DataLibrary.Tests
             AssertAreEqual(expected, result);
         }
 
+        [Test]
+        public void CloneKeepsTheRecordDate()
+        {
+            var date = new DateTime(2026, 12, 10);
+            var data = new QuiverLobbying { Symbol = Symbol.Empty, Time = DateTime.Today, Client = "client", Date = date };
+            var universe = new QuiverLobbyingUniverse { Symbol = Symbol.Empty, Time = DateTime.Today, Client = "client", Date = date };
+
+            Assert.AreEqual(date, ((QuiverLobbying)data.Clone()).Date);
+            Assert.AreEqual(date, ((QuiverLobbyingUniverse)universe.Clone()).Date);
+        }
+
         private void AssertAreEqual(object expected, object result, bool filterByCustomAttributes = false)
         {
             foreach (var propertyInfo in expected.GetType().GetProperties())

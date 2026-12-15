@@ -183,30 +183,55 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void WeekendRowsGoToMondaysUniverseFile()
         {
-            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 1, 0, 0));
-            var live = CreateLiveEnumerator(true, new DateTime(2026, 12, 11, 1, 0, 0), timeProvider);
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 12, 1, 0, 0));
+            var live = CreateLiveEnumerator(true, new DateTime(2026, 12, 12, 1, 0, 0), timeProvider);
             var received = ReadLive(live);
-
-            // Friday's run, a second run on Friday, then Saturday's and Sunday's, each finding a new record
-            Run("20261212", Record("TAX", "2026-12-10"));
-            Publish();
-            Run("20261212", Record("TAX", "2026-12-10"), Record("TRD", "2026-12-11"));
-            Publish();
-            Run("20261213", Record("TAX", "2026-12-10"), Record("TRD", "2026-12-11"));
-            Publish();
-            Run("20261214", Record("TRD", "2026-12-11"), Record("ENV", "2026-12-11"));
-            Publish();
-            foreach (var time in new[] { new DateTime(2026, 12, 12, 1, 0, 0), new DateTime(2026, 12, 13, 1, 0, 0), new DateTime(2026, 12, 14, 1, 0, 0) })
+            var records = new Dictionary<DateTime, string[]>
             {
-                timeProvider.SetCurrentTimeUtc(time);
+                [new(2026, 12, 10)] = [Record("TAX", "2026-12-10")],
+                [new(2026, 12, 11)] = [Record("TRD", "2026-12-11")],
+                [new(2026, 12, 12)] = [Record("ENV", "2026-12-12")]
+            };
+
+            // Friday's run, then a second one that finds a late record of Thursday's
+            RunWindow("20261212", records);
+            Publish();
+            records[new(2026, 12, 10)] = [.. records[new(2026, 12, 10)], Record("LBR", "2026-12-10")];
+            RunWindow("20261212", records);
+            Publish();
+            // Saturday's run, then Sunday's, which finds Monday's file delivered and leaves its record to Monday's run
+            RunWindow("20261213", records);
+            Publish();
+            RunWindow("20261214", records);
+            Publish();
+            RunWindow("20261215", records);
+            Publish();
+            foreach (var day in new[] { 13, 14, 15 })
+            {
+                timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, day, 1, 0, 0));
                 received.AddRange(ReadLive(live));
             }
 
-            // Ticker rows keep their day; the universe selects all three at Monday's start, before the open
+            // Ticker rows keep their day; the universe selects Friday's and Saturday's at Monday's start, before the open
             var folder = Path.Combine(_root, "data", "alternative", "quiver", "lobbying");
-            CollectionAssert.AreEqual(new[] { "20261211", "20261212", "20261213" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
-            CollectionAssert.AreEqual(new[] { "20261214.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName));
-            CollectionAssert.AreEqual(new[] { "20261214 00:00: ENV, TAX, TRD" }, received);
+            CollectionAssert.AreEqual(new[] { "20261211", "20261212", "20261212", "20261214" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
+            CollectionAssert.AreEqual(new[] { "20261214.csv", "20261215.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            CollectionAssert.AreEqual(new[] { "20261214 00:00: LBR, TAX, TRD", "20261215 00:00: ENV" }, received);
+        }
+
+        /// <summary>
+        /// A run through the window the processing fetches, with the configured look-back of 0
+        /// </summary>
+        private void RunWindow(string availableDate, Dictionary<DateTime, string[]> records)
+        {
+            using var downloader = new QuiverLobbyingDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
+            var date = DateTime.ParseExact(availableDate, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+            foreach (var fetched in QuiverLobbyingDataDownloader.FetchDates(date.AddDays(-2), 0))
+            {
+                downloader.AddFetched($"[{string.Join(",", records.GetValueOrDefault(fetched) ?? [])}]");
+            }
+            Assert.IsTrue(downloader.Flush(date));
+            Assert.IsTrue(downloader.ProcessUniverse(date));
         }
 
         private void Run(string availableDate, params string[] records)

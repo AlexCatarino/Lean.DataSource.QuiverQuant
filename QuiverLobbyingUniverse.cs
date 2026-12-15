@@ -175,6 +175,7 @@ namespace QuantConnect.DataSource
                 Issue = Issue,
                 SpecificIssue = SpecificIssue,
                 Amount = Amount,
+                Date = Date,
             };
         }
     }

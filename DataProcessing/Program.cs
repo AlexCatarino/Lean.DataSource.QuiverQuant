@@ -92,7 +92,18 @@ namespace QuantConnect.DataProcessing
                         instance =>
                         {
                             // A window of dates, so a run finds what a skipped or failed run left out
-                            if (!instance.Run(processingStartDate, processingDate))
+                            var fetched = false;
+                            foreach (var date in QuiverLobbyingDataDownloader.FetchDates(processingDate, processingDateLookback))
+                            {
+                                if (instance.Run(date, date))
+                                {
+                                    fetched = true;
+                                    continue;
+                                }
+                                Log.Error($"QuantConnect.DataProcessing.Program.Main(): Failed to download/process " +
+                                    $"{VendorName} {QuiverLobbyingDataDownloader.VendorDataName} data for date: {date:yyyy-MM-dd}");
+                            }
+                            if (!fetched)
                             {
                                 return false;
                             }
