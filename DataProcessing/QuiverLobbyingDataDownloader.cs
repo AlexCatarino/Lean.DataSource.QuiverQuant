@@ -127,16 +127,22 @@ namespace QuantConnect.DataProcessing
         /// <returns>True on success</returns>
         public bool Flush(DateTime availableDate)
         {
-            if (File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{availableDate:yyyyMMdd}.csv")))
+            // A ticker row ends a day after its first column
+            var date = availableDate.AddDays(-1);
+            // Only delivered rows count: a failed run's output is not published
+            var delivered = _lobbyingByTicker.Keys.ToDictionary(x => x, x => ReadDelivered(Path.Combine(_processedDataDirectory, $"{x.ToLowerInvariant()}.csv")));
+            if (delivered.Values.Any(lines => lines.Any(x => x.StartsWith($"{date:yyyyMMdd},"))))
             {
-                // Live reads a day's ticker and universe rows once: the next day's run adds these with its own day
+                // Live reads a ticker's rows of a day once: the next day's run adds these with its own day
                 Log.Trace($"QuiverLobbyingDataDownloader.Flush(): {availableDate:yyyyMMdd} is delivered, nothing to add");
                 return true;
             }
             try
             {
-                // A ticker row ends a day after its first column
-                _lobbyingByTicker.DoForEach(kvp => SaveContentToFile(kvp.Key, kvp.Value, availableDate.AddDays(-1)));
+                foreach (var (ticker, rows) in _lobbyingByTicker)
+                {
+                    SaveContentToFile(ticker, delivered[ticker], rows, date);
+                }
             }
             catch (Exception e)
             {
@@ -147,8 +153,8 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Writes the records this run added to the universe file of the day they become available. Earlier files
-        /// are never rewritten: their rows reached live algorithms on their day.
+        /// Writes the records this run added to the universe file of the day they become available, or of Monday for
+        /// a weekend day. Files live has read are never rewritten: their rows reached live algorithms on their day.
         /// </summary>
         /// <param name="availableDate">The UTC day the rows become available, as given to <see cref="Flush"/></param>
         /// <returns>True if the universe file was written or there was nothing to add</returns>
@@ -170,7 +176,9 @@ namespace QuantConnect.DataProcessing
                 var mapFileProvider = new LocalZipMapFileProvider();
                 mapFileProvider.Initialize(new DefaultDataProvider());
 
-                List<string> lines = [];
+                var name = $"{UniverseDate(availableDate):yyyyMMdd}.csv";
+                // A weekend day's run adds to the Monday file an earlier run delivered; live has not read it yet
+                var lines = ReadDelivered(Path.Combine(_processedDataDirectory, "universe", name));
                 foreach (var (ticker, rows) in _added)
                 {
                     var sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, availableDate);
@@ -179,7 +187,7 @@ namespace QuantConnect.DataProcessing
                         lines.Add($"{sid},{ticker}{row[row.IndexOf(',')..]}");
                     }
                 }
-                File.WriteAllLines(Path.Combine(_universeFolder, $"{availableDate:yyyyMMdd}.csv"), lines.OrderBy(x => x));
+                File.WriteAllLines(Path.Combine(_universeFolder, name), lines.OrderBy(x => x));
             }
             catch (Exception e)
             {
@@ -192,16 +200,12 @@ namespace QuantConnect.DataProcessing
         /// <summary>
         /// Appends to a ticker's delivered file the fetched records it does not hold yet; the rows it holds keep their day.
         /// </summary>
-        /// <param name="name">File name (ticker)</param>
+        /// <param name="ticker">The ticker</param>
+        /// <param name="lines">The ticker's delivered rows</param>
         /// <param name="contents">Fetched rows, without their first column</param>
         /// <param name="date">The first column of the new rows</param>
-        private void SaveContentToFile(string name, IEnumerable<string> contents, DateTime date)
+        private void SaveContentToFile(string ticker, List<string> lines, IEnumerable<string> contents, DateTime date)
         {
-            var ticker = name.ToUpperInvariant();
-            name = name.ToLowerInvariant();
-            // Only delivered rows count: a failed run's output is not published
-            var delivered = Path.Combine(_processedDataDirectory, $"{name}.csv");
-            List<string> lines = File.Exists(delivered) ? [.. File.ReadAllLines(delivered).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
             var held = lines.Select(Identity).ToHashSet();
 
             var added = contents
@@ -214,8 +218,22 @@ namespace QuantConnect.DataProcessing
             }
             _added[ticker] = added;
 
-            File.WriteAllLines(Path.Combine(_destinationFolder, $"{name}.csv"), lines.Concat(added));
+            File.WriteAllLines(Path.Combine(_destinationFolder, $"{ticker.ToLowerInvariant()}.csv"), lines.Concat(added));
         }
+
+        /// <summary>
+        /// The universe file of the rows available on a day. A universe read on Saturday or Sunday is replaced by
+        /// Monday's before the open, so a weekend day's rows go to Monday's file.
+        /// </summary>
+        private static DateTime UniverseDate(DateTime availableDate) => availableDate.DayOfWeek switch
+        {
+            DayOfWeek.Saturday => availableDate.AddDays(2),
+            DayOfWeek.Sunday => availableDate.AddDays(1),
+            _ => availableDate
+        };
+
+        private static List<string> ReadDelivered(string path) =>
+            File.Exists(path) ? [.. File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
 
         /// <summary>
         /// A record's row without the day it became available

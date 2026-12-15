@@ -36,7 +36,7 @@ namespace QuantConnect.DataLibrary.Tests
     public class QuiverLobbyingDataDownloaderTests
     {
         private const string Sid = "AAPL R735QTJ8XC9X";
-        private const string DeliveredRow = "20261206,Apple Inc,TAX,Tax reform,50000,20261205";
+        private const string DeliveredRow = "20261203,Apple Inc,TAX,Tax reform,50000,20261202";
 
         private string _root;
         private string _processed;
@@ -53,7 +53,7 @@ namespace QuantConnect.DataLibrary.Tests
 
             var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
             Directory.CreateDirectory(mapFiles);
-            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261201.zip"), ZipArchiveMode.Create))
+            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261128.zip"), ZipArchiveMode.Create))
             using (var writer = new StreamWriter(zip.CreateEntry("aapl.csv").Open()))
             {
                 writer.Write("19980102,aapl,Q\n20501231,aapl,Q\n");
@@ -61,7 +61,7 @@ namespace QuantConnect.DataLibrary.Tests
 
             _dataFolder = Config.Get("data-folder");
             Config.Set("data-folder", Path.Combine(_root, "data"));
-            Config.Set("map-file-provider-lookup-date", "20261201");
+            Config.Set("map-file-provider-lookup-date", "20261128");
             Globals.Reset();
         }
 
@@ -78,40 +78,40 @@ namespace QuantConnect.DataLibrary.Tests
         public void RunAddsNewRecordsForTheNextDayAndKeepsTheDeliveredRows()
         {
             Deliver("aapl.csv", DeliveredRow);
-            Deliver(Path.Combine("universe", "20261206.csv"), $"{Sid},AAPL,Apple Inc,TAX,Tax reform,50000,20261205");
+            Deliver(Path.Combine("universe", "20261203.csv"), $"{Sid},AAPL,Apple Inc,TAX,Tax reform,50000,20261202");
 
-            Run("20261212", Record("TAX", "2026-12-05"), Record("TRD", "2026-12-10"));
+            Run("20261209", Record("TAX", "2026-12-02"), Record("TRD", "2026-12-07"));
 
-            CollectionAssert.AreEqual(new[] { DeliveredRow, "20261211,Apple Inc,TRD,Tax reform,50000,20261210" }, Read("aapl.csv"));
-            CollectionAssert.AreEqual(new[] { "20261212.csv" }, UniverseFiles());
-            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Apple Inc,TRD,Tax reform,50000,20261210" }, Read(Path.Combine("universe", "20261212.csv")));
+            CollectionAssert.AreEqual(new[] { DeliveredRow, "20261208,Apple Inc,TRD,Tax reform,50000,20261207" }, Read("aapl.csv"));
+            CollectionAssert.AreEqual(new[] { "20261209.csv" }, UniverseFiles());
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Apple Inc,TRD,Tax reform,50000,20261207" }, Read(Path.Combine("universe", "20261209.csv")));
         }
 
         [Test]
         public void SecondRunOnADayWritesNothingAndTheNextDayAddsItsRecords()
         {
-            Run("20261212", Record("TAX", "2026-12-10"));
+            Run("20261209", Record("TAX", "2026-12-07"));
             Publish();
 
-            // Live may have read the rows dated 20261212 already
-            Run("20261212", Record("TAX", "2026-12-10"), Record("TRD", "2026-12-10"));
+            // Live may have read the rows dated 20261209 already
+            Run("20261209", Record("TAX", "2026-12-07"), Record("TRD", "2026-12-07"));
             CollectionAssert.IsEmpty(UniverseFiles());
 
-            Run("20261213", Record("TAX", "2026-12-10"), Record("TRD", "2026-12-10"));
-            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Apple Inc,TRD,Tax reform,50000,20261210" }, Read(Path.Combine("universe", "20261213.csv")));
+            Run("20261210", Record("TAX", "2026-12-07"), Record("TRD", "2026-12-07"));
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Apple Inc,TRD,Tax reform,50000,20261207" }, Read(Path.Combine("universe", "20261210.csv")));
         }
 
         [Test]
         public void RetryOverAFailedRunsOutputAddsItsRecords()
         {
-            Run("20261212", Record("TAX", "2026-12-10"));
+            Run("20261209", Record("TAX", "2026-12-07"));
             // The run failed before its universe file was written
-            File.Delete(Path.Combine(_output, "universe", "20261212.csv"));
+            File.Delete(Path.Combine(_output, "universe", "20261209.csv"));
 
-            Run("20261212", Record("TAX", "2026-12-10"));
+            Run("20261209", Record("TAX", "2026-12-07"));
 
-            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Apple Inc,TAX,Tax reform,50000,20261210" }, Read(Path.Combine("universe", "20261212.csv")));
-            CollectionAssert.AreEqual(new[] { "20261211,Apple Inc,TAX,Tax reform,50000,20261210" }, Read("aapl.csv"));
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Apple Inc,TAX,Tax reform,50000,20261207" }, Read(Path.Combine("universe", "20261209.csv")));
+            CollectionAssert.AreEqual(new[] { "20261208,Apple Inc,TAX,Tax reform,50000,20261207" }, Read("aapl.csv"));
         }
 
         [Test]
@@ -119,7 +119,7 @@ namespace QuantConnect.DataLibrary.Tests
         {
             Deliver("aapl.csv", DeliveredRow);
 
-            Run("20261212", Record("TAX", "2026-12-05"));
+            Run("20261209", Record("TAX", "2026-12-02"));
 
             Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
             CollectionAssert.IsEmpty(UniverseFiles());
@@ -130,54 +130,83 @@ namespace QuantConnect.DataLibrary.Tests
         {
             var config = new SubscriptionDataConfig(typeof(QuiverLobbying), Symbol.Create("AAPL", SecurityType.Base, Market.USA),
                 Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
-            var record = (QuiverLobbying)new QuiverLobbying().Reader(config, "20261211,Apple Inc,TRD,Tax reform,50000,20261210", new DateTime(2026, 12, 11), false);
-            var universe = (QuiverLobbyingUniverse)new QuiverLobbyingUniverse().Reader(null, $"{Sid},AAPL,Apple Inc,TRD,Tax reform,50000,20261210", new DateTime(2026, 12, 12), false);
+            var record = (QuiverLobbying)new QuiverLobbying().Reader(config, "20261208,Apple Inc,TRD,Tax reform,50000,20261207", new DateTime(2026, 12, 8), false);
+            var universe = (QuiverLobbyingUniverse)new QuiverLobbyingUniverse().Reader(null, $"{Sid},AAPL,Apple Inc,TRD,Tax reform,50000,20261207", new DateTime(2026, 12, 9), false);
 
-            Assert.AreEqual(new DateTime(2026, 12, 12), record.EndTime);
-            Assert.AreEqual(new DateTime(2026, 12, 10), record.Date);
-            Assert.AreEqual(new DateTime(2026, 12, 12), universe.EndTime);
-            Assert.AreEqual(new DateTime(2026, 12, 10), universe.Date);
+            Assert.AreEqual(new DateTime(2026, 12, 9), record.EndTime);
+            Assert.AreEqual(new DateTime(2026, 12, 7), record.Date);
+            Assert.AreEqual(new DateTime(2026, 12, 9), universe.EndTime);
+            Assert.AreEqual(new DateTime(2026, 12, 7), universe.Date);
         }
 
         [TestCase(true)]
         [TestCase(false)]
         public void LiveGetsWhatABacktestGetsAndNothingBeforeItWasFetched(bool universe)
         {
-            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 6, 0, 0));
-            var live = CreateLiveEnumerator(universe, new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 8, 6, 0, 0));
+            var live = CreateLiveEnumerator(universe, new DateTime(2026, 12, 7, 12, 0, 0), timeProvider);
             var received = ReadLive(live);
 
             // The day's run, a second run later that day with another record, then the next day's run
-            Run("20261212", Record("TAX", "2026-12-10"));
+            Run("20261209", Record("TAX", "2026-12-07"));
             Publish();
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 7, 30, 0));
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 8, 7, 30, 0));
             received.AddRange(ReadLive(live));
-            Run("20261212", Record("TRD", "2026-12-10"));
+            Run("20261209", Record("TRD", "2026-12-07"));
             Publish();
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 15, 30, 0));
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 8, 15, 30, 0));
             received.AddRange(ReadLive(live));
-            Run("20261213", Record("TRD", "2026-12-10"));
+            Run("20261210", Record("TRD", "2026-12-07"));
             Publish();
-            foreach (var time in new[] { new DateTime(2026, 12, 12, 7, 30, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
+            foreach (var time in new[] { new DateTime(2026, 12, 9, 7, 30, 0), new DateTime(2026, 12, 10, 1, 0, 0) })
             {
                 timeProvider.SetCurrentTimeUtc(time);
                 received.AddRange(ReadLive(live));
             }
 
             // Each run's records reach live at the start of the day after it, as a backtest reading the files gets them
-            CollectionAssert.AreEqual(new[] { "20261212 00:00: TAX", "20261213 00:00: TRD" }, received);
+            CollectionAssert.AreEqual(new[] { "20261209 00:00: TAX", "20261210 00:00: TRD" }, received);
             if (universe)
             {
                 // A backtest reads each day's file
                 var folder = Path.Combine(_root, "data", "alternative", "quiver", "lobbying", "universe");
-                CollectionAssert.AreEqual(new[] { "20261212.csv", "20261213.csv" }, Directory.GetFiles(folder).Select(Path.GetFileName).OrderBy(x => x));
+                CollectionAssert.AreEqual(new[] { "20261209.csv", "20261210.csv" }, Directory.GetFiles(folder).Select(Path.GetFileName).OrderBy(x => x));
             }
             else
             {
                 // A backtest reads the whole ticker file, as a reader started now does
-                var backtest = CreateLiveEnumerator(false, new DateTime(2026, 12, 10, 12, 0, 0), new ManualTimeProvider(new DateTime(2026, 12, 13, 1, 0, 0)));
+                var backtest = CreateLiveEnumerator(false, new DateTime(2026, 12, 7, 12, 0, 0), new ManualTimeProvider(new DateTime(2026, 12, 10, 1, 0, 0)));
                 CollectionAssert.AreEqual(received, ReadLive(backtest));
             }
+        }
+
+        [Test]
+        public void WeekendRowsGoToMondaysUniverseFile()
+        {
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 1, 0, 0));
+            var live = CreateLiveEnumerator(true, new DateTime(2026, 12, 11, 1, 0, 0), timeProvider);
+            var received = ReadLive(live);
+
+            // Friday's run, a second run on Friday, then Saturday's and Sunday's, each finding a new record
+            Run("20261212", Record("TAX", "2026-12-10"));
+            Publish();
+            Run("20261212", Record("TAX", "2026-12-10"), Record("TRD", "2026-12-11"));
+            Publish();
+            Run("20261213", Record("TAX", "2026-12-10"), Record("TRD", "2026-12-11"));
+            Publish();
+            Run("20261214", Record("TRD", "2026-12-11"), Record("ENV", "2026-12-11"));
+            Publish();
+            foreach (var time in new[] { new DateTime(2026, 12, 12, 1, 0, 0), new DateTime(2026, 12, 13, 1, 0, 0), new DateTime(2026, 12, 14, 1, 0, 0) })
+            {
+                timeProvider.SetCurrentTimeUtc(time);
+                received.AddRange(ReadLive(live));
+            }
+
+            // Ticker rows keep their day; the universe selects all three at Monday's start, before the open
+            var folder = Path.Combine(_root, "data", "alternative", "quiver", "lobbying");
+            CollectionAssert.AreEqual(new[] { "20261211", "20261212", "20261213" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
+            CollectionAssert.AreEqual(new[] { "20261214.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName));
+            CollectionAssert.AreEqual(new[] { "20261214 00:00: ENV, TAX, TRD" }, received);
         }
 
         private void Run(string availableDate, params string[] records)
