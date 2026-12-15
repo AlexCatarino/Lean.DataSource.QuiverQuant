@@ -214,6 +214,23 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(false, result.IsOther);
         }
 
+        // Issue #12: rows of another layout left in the 2026-07-31 files
+        [Test]
+        public void ReadersSkipRowsOfAnotherLayoutAndReadTheNextOne()
+        {
+            var symbol = new Symbol(SecurityIdentifier.Parse("AAPL R735QTJ8XC9X"), "AAPL");
+            var factory = new QuiverInsiderTrading();
+            var universeFactory = new QuiverInsiderTradingUniverse();
+
+            Assert.IsNull(factory.Reader(CreateConfig(symbol), "20260731,Example Person,100,10,150", new DateTime(2026, 7, 31), false));
+            Assert.IsNull(universeFactory.Reader(null, "AAPL R735QTJ8XC9X,AAPL,Example Person,100,10,150", new DateTime(2026, 7, 31), false));
+
+            var row = (QuiverInsiderTrading)factory.Reader(CreateConfig(symbol), "20260801,,20260730,P,150.25,100,500,A,D,John Smith,CEO,T,T,F,", new DateTime(2026, 8, 1), false);
+            var universeRow = (QuiverInsiderTradingUniverse)universeFactory.Reader(null, "AAPL R735QTJ8XC9X,AAPL,,20260730,P,150.25,100,500,A,D,John Smith,CEO,T,T,F,", new DateTime(2026, 8, 1), false);
+            Assert.AreEqual("John Smith", row.Name);
+            Assert.AreEqual("John Smith", universeRow.Name);
+        }
+
         private static SubscriptionDataConfig CreateConfig(Symbol symbol)
         {
             return new SubscriptionDataConfig(

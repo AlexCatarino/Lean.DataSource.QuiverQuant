@@ -106,6 +106,8 @@ namespace QuantConnect.DataLibrary.Tests
             trades = [.. trades, Trade("John Roe", "2026-12-08", "2026-12-08T14:00:00.000", "2026-12-08T14:05:00.000")];
             Run("20261209", trades);
             CollectionAssert.IsEmpty(UniverseFiles());
+            StringAssert.Contains(",AAPL,", Read(QuiverDeliveryQueue.PendingFileName).Single());
+            Publish();
 
             Run("20261210", trades);
             var universe = Read(Path.Combine("universe", "20261210.csv"));
@@ -114,20 +116,109 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void UnmappedTickerReachesTheUniverseOnceItMaps()
+        public void SecondRunsLateTradeIsPublishedByTheNextRunAfterItLeftTheWindow()
         {
-            string[] trades = [Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000", "NEWC")];
-            Run("20261209", trades);
+            Run("20261209", Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000"));
+            Publish();
+            Run("20261209", Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000"),
+                Trade("John Roe", "2026-12-01", "2026-12-01T14:00:00.000", "2026-12-01T14:05:00.000"));
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
+            Publish();
+
+            // The next run's response no longer has the late trade
+            Run("20261210", Trade("Ann Poe", "2026-12-08", "2026-12-08T21:00:00.000", "2026-12-08T21:05:00.000", "MSFT"));
+            CollectionAssert.AreEqual(new[] { "20261209", "20261210" }, Read("aapl.csv").Select(x => x[..8]));
+            StringAssert.Contains(",John Roe,", Read("aapl.csv")[1]);
+            Assert.AreEqual(1, Read(Path.Combine("universe", "20261210.csv")).Count(x => x.Contains(",John Roe,")));
+            Publish();
+
+            // Delivered to both outputs, it leaves the pending file
+            Run("20261211", Trade("Ann Poe", "2026-12-08", "2026-12-08T21:00:00.000", "2026-12-08T21:05:00.000", "MSFT"));
+            CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName).Where(x => x.Contains(",AAPL,")));
+        }
+
+        [Test]
+        public void UnmappedTickerReachesTheUniverseOnceItMapsAfterItLeftTheWindow()
+        {
+            Run("20261209", Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000", "NEWC"));
             StringAssert.StartsWith("20261209,", Read("newc.csv").Single());
             CollectionAssert.IsEmpty(UniverseFiles());
             Publish();
 
-            AddMapFile("newc", "20261209");
-            Run("20261210", trades);
+            // Its map arrives when the response no longer has the trade
+            AddMapFile("newc", "20261201");
+            Run("20261222", Trade("Ann Poe", "2026-12-18", "2026-12-18T21:00:00.000", "2026-12-18T21:05:00.000"));
 
             // The ticker file keeps the row of its day; the universe gets it with this run's day
             Assert.IsFalse(File.Exists(Path.Combine(_output, "newc.csv")));
-            StringAssert.Contains(",NEWC,", Read(Path.Combine("universe", "20261210.csv")).Single());
+            StringAssert.Contains(",NEWC,", Read(Path.Combine("universe", "20261222.csv")).Single(x => x.Contains("Jane Doe")));
+        }
+
+        [Test]
+        public void TickerIsMappedOnItsUploadNotOnItsDelivery()
+        {
+            // OLDCO traded as REUS until 12-08; another company lists as REUS on 12-09
+            AddMapFile("oldco", "19980102", "20261130,oldco", "20261208,reus");
+            AddMapFile("reus", "20261209");
+
+            Run("20261210", Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000", "REUS"),
+                Trade("John Roe", "2026-12-09", "2026-12-09T21:00:00.000", "2026-12-09T21:05:00.000", "REUS"));
+
+            var universe = Read(Path.Combine("universe", "20261210.csv"));
+            StringAssert.StartsWith("OLDCO ", universe.Single(x => x.Contains("Jane Doe")));
+            StringAssert.StartsWith("REUS ", universe.Single(x => x.Contains("John Roe")));
+        }
+
+        [Test]
+        public void RunWithoutMapFilesWritesTheTickerFilesAndTheUniverseFollows()
+        {
+            var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
+            Directory.Move(mapFiles, mapFiles + "-away");
+            Run("20261209", Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000"));
+            StringAssert.StartsWith("20261209,", Read("aapl.csv").Single());
+            CollectionAssert.IsEmpty(UniverseFiles());
+            Publish();
+
+            Directory.Move(mapFiles + "-away", mapFiles);
+            Run("20261210", Trade("Ann Poe", "2026-12-08", "2026-12-08T21:00:00.000", "2026-12-08T21:05:00.000", "MSFT"));
+            StringAssert.Contains(",AAPL,", Read(Path.Combine("universe", "20261210.csv")).Single(x => x.Contains("Jane Doe")));
+        }
+
+        [Test]
+        public void FailedProcessingDateFailsTheRunAndPublishesTheRestOfTheWindow()
+        {
+            using var downloader = new FailingDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"),
+                new DateTime(2026, 12, 8), Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000"));
+
+            Assert.IsFalse(downloader.RunWindow(new DateTime(2026, 12, 8), 0, new DateTime(2026, 12, 9)));
+            Assert.AreEqual(1, Read("aapl.csv").Length);
+        }
+
+        [Test]
+        public void EmptyResponseForTheProcessingDateIsNoFailure()
+        {
+            using var downloader = new FailingDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"),
+                DateTime.MinValue, Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000"));
+
+            Assert.IsTrue(downloader.RunWindow(new DateTime(2026, 12, 8), 0, new DateTime(2026, 12, 9)));
+        }
+
+        /// <summary>
+        /// Answers each day of the window from memory: the trade on the day before the processing date, an empty
+        /// response on the others, and a failed request on <paramref name="failing"/>
+        /// </summary>
+        private class FailingDownloader(string output, string processed, DateTime failing, string trade)
+            : QuiverInsiderTradingDataDownloader(output, processed, "token")
+        {
+            public override bool Run(DateTime processDate)
+            {
+                if (processDate == failing)
+                {
+                    return false;
+                }
+                AddFetched(processDate == new DateTime(2026, 12, 7) ? $"[{trade}]" : "[]", processDate);
+                return true;
+            }
         }
 
         [Test]
@@ -270,7 +361,7 @@ namespace QuantConnect.DataLibrary.Tests
             uploads[new(2026, 12, 10)] = [.. uploads[new(2026, 12, 10)], Trade("Bob Lee", "2026-12-10", "2026-12-10T23:00:00.000", "2026-12-10T23:55:00.000")];
             RunWindow("20261212", uploads);
             Publish();
-            // Saturday's run, then Sunday's, which finds Monday's file delivered and leaves its trade to Monday's run
+            // Saturday's run, then Sunday's, which adds to Monday's file before live opens it
             RunWindow("20261213", uploads);
             Publish();
             RunWindow("20261214", uploads);
@@ -285,9 +376,9 @@ namespace QuantConnect.DataLibrary.Tests
 
             // Ticker rows keep their day; the universe selects Friday's and Saturday's at Monday's start, before the open
             var folder = Path.Combine(_root, "data", "alternative", "quiver", "insidertrading");
-            CollectionAssert.AreEqual(new[] { "20261212", "20261213", "20261213", "20261215" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
-            CollectionAssert.AreEqual(new[] { "20261214.csv", "20261215.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName).OrderBy(x => x));
-            CollectionAssert.AreEqual(new[] { "20261214 00:00: Bob Lee, Jane Doe, John Roe", "20261215 00:00: Ann Poe" }, received);
+            CollectionAssert.AreEqual(new[] { "20261212", "20261213", "20261213", "20261214" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
+            CollectionAssert.AreEqual(new[] { "20261214.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            CollectionAssert.AreEqual(new[] { "20261214 00:00: Ann Poe, Bob Lee, Jane Doe, John Roe" }, received);
         }
 
         /// <summary>
@@ -302,7 +393,6 @@ namespace QuantConnect.DataLibrary.Tests
                 downloader.AddFetched($"[{string.Join(",", uploads.GetValueOrDefault(fetched) ?? [])}]", fetched);
             }
             Assert.IsTrue(downloader.Flush(date));
-            Assert.IsTrue(downloader.ProcessUniverse(date));
         }
 
         private void Run(string availableDate, params string[] trades)
@@ -311,16 +401,16 @@ namespace QuantConnect.DataLibrary.Tests
             using var downloader = new QuiverInsiderTradingDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
             downloader.AddFetched($"[{string.Join(",", trades)}]", date.AddDays(-2));
             Assert.IsTrue(downloader.Flush(date));
-            Assert.IsTrue(downloader.ProcessUniverse(date));
         }
 
         private void Deliver(string name, params string[] lines) => File.WriteAllLines(Path.Combine(_processed, name), lines);
 
-        private void AddMapFile(string ticker, string listed)
+        private void AddMapFile(string ticker, string listed, params string[] renames)
         {
             using var zip = ZipFile.Open(Path.Combine(_root, "data", "equity", "usa", "map_files", "map_files_20261128.zip"), ZipArchiveMode.Update);
             using var writer = new StreamWriter(zip.CreateEntry($"{ticker}.csv").Open());
-            writer.Write($"{listed},{ticker},Q\n20501231,{ticker},Q\n");
+            var rows = renames.Length > 0 ? renames : [$"20501231,{ticker}"];
+            writer.Write($"{listed},{ticker},Q\n{string.Concat(rows.Select(x => $"{x},Q\n"))}");
         }
 
         /// <summary>

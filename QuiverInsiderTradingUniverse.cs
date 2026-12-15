@@ -140,6 +140,11 @@ namespace QuantConnect.DataSource
         public override BaseData Reader(SubscriptionDataConfig config, string line, DateTime date, bool isLiveMode)
         {
             var csv = line.Split(',');
+            // Rows of another layout, such as the 6-column rows of 2026-07-31, are skipped rather than stop the universe
+            if (csv.Length is not (15 or 16))
+            {
+                return null;
+            }
             // Rows written before the Name column was added have 15 columns and no Name
             var nameOffset = csv.Length > 15 ? 1 : 0;
 
