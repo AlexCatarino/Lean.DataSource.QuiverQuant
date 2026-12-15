@@ -27,13 +27,15 @@ namespace QuantConnect.DataProcessing
     /// Publishes a dataset's fetched rows once each, to its ticker files and its universe, in files live has not read.
     /// A row a run cannot publish yet (a second run on a day, a ticker that does not map yet, map files missing) stays
     /// in the dataset's pending file until both delivered outputs hold it, so a later run publishes it whatever its
-    /// fetch window. A recent delivered ticker row the universe lacks, as after a partial publication, is added to it.
+    /// fetch window. A recent delivered row only one output holds, as after a partial publication, gets the other.
     /// </summary>
     /// <param name="destinationFolder">The folder the run writes</param>
     /// <param name="processedFolder">The folder of the delivered files</param>
     /// <param name="identity">What identifies a row when Quiver re-uploads it, the whole row by default</param>
     /// <remarks>Rows are a ticker file's line without its first column, the day it becomes available, and a
-    /// universe file's line without its first two columns, the security and its ticker</remarks>
+    /// universe file's line without its first two columns, the security and its ticker. A row belongs to the company
+    /// its ticker named on its map date, and is delivered once the universe holds it under that company's security
+    /// and, while the company is listed, the file its subscription reads on the row's day holds it.</remarks>
     public class QuiverDeliveryQueue(string destinationFolder, string processedFolder, Func<string, string> identity = null)
     {
         /// <summary>
@@ -42,13 +44,16 @@ namespace QuantConnect.DataProcessing
         public const string PendingFileName = "_pending.csv";
 
         /// <summary>
-        /// The days of delivered ticker rows a run checks against the universe
+        /// The days of delivered rows a run checks for the other output
         /// </summary>
         public const int ReconcileDays = 30;
 
+        // A row's two outputs are dated this close: a run writes both within a weekend, a repair within ReconcileDays
+        private const int OutputsApartDays = ReconcileDays + 5;
+
         private readonly Func<string, string> _identity = identity ?? (x => x);
         private readonly Dictionary<(string Ticker, string Id), Entry> _rows = [];
-        private readonly Dictionary<string, Dictionary<string, DateTime>> _tickerFiles = [];
+        private readonly Dictionary<string, Dictionary<string, List<DateTime>>> _tickerFiles = [];
 
         /// <summary>
         /// Queues a fetched row
@@ -56,19 +61,19 @@ namespace QuantConnect.DataProcessing
         /// <param name="ticker">The ticker the row names its company by</param>
         /// <param name="row">The row without the day it becomes available</param>
         /// <param name="mapDate">The date the ticker named the company: the row's own date, never its delivery</param>
-        public void Add(string ticker, string row, DateTime mapDate) => Add(ticker, row, mapDate.Date, null);
+        /// <param name="labeled">When Quiver labeled the row with the ticker, its upload, when later than its date</param>
+        public void Add(string ticker, string row, DateTime mapDate, DateTime? labeled = null) =>
+            Add(new(ticker, row, mapDate.Date, labeled?.Date, null));
 
-        private void Add(string ticker, string row, DateTime mapDate, DateTime? universeDate)
+        private void Add(Entry entry)
         {
-            var key = (ticker, _identity(row));
-            if (!_rows.TryGetValue(key, out var entry))
+            var key = (entry.Ticker, _identity(entry.Row));
+            if (_rows.TryGetValue(key, out var queued))
             {
-                _rows[key] = new(row, mapDate, universeDate);
-                return;
+                // A row Quiver lists twice is published once, as its earliest copy, under the security it was given
+                entry = (entry.MapDate < queued.MapDate ? entry : queued) with { Sid = queued.Sid ?? entry.Sid };
             }
-            // A row Quiver lists twice is published once, as its earliest copy
-            var earlier = mapDate < entry.MapDate;
-            _rows[key] = new(earlier ? row : entry.Row, earlier ? mapDate : entry.MapDate, entry.UniverseDate ?? universeDate);
+            _rows[key] = entry;
         }
 
         /// <summary>
@@ -85,39 +90,44 @@ namespace QuantConnect.DataProcessing
         {
             foreach (var line in ReadLines(Path.Combine(processedFolder, PendingFileName)))
             {
-                var parts = line.Split(',', 4);
-                if (parts.Length == 4 && TryParseDate(parts[0], out var mapDate))
+                var parts = line.Split(',', 5);
+                if (parts.Length == 5 && TryParseDate(parts[0], out var mapDate))
                 {
-                    Add(parts[2], parts[3], mapDate, TryParseDate(parts[1], out var date) ? date : null);
+                    Add(new(parts[3], parts[4], mapDate, TryParseDate(parts[1], out var labeled) ? labeled : null, parts[2].Length > 0 ? parts[2] : null));
                 }
             }
+            // Without map files neither the company nor its file is known: a raw ticker file may be another company's
+            if (!map.Available)
+            {
+                Log.Trace($"QuiverDeliveryQueue.Publish(): No map files, {_rows.Count} rows wait for the next run");
+                return WritePending(_rows.Values.Select(x => new QueuedRow(x, _identity(x.Row), null)));
+            }
 
-            // Only delivered files count: a failed run's output is not published
+            Dictionary<(string Owner, string Id), QueuedRow> rows = [];
+            foreach (var (key, entry) in _rows)
+            {
+                var issuer = (entry.Sid != null ? map.Issuer(entry.Sid) : null) ?? map.Find(key.Ticker, entry.MapDate, entry.Labeled);
+                rows.TryAdd((issuer?.Sid ?? $"?{key.Ticker}", key.Id), new(entry, key.Id, issuer));
+            }
+
+            // A recent row only one output holds, as when a run's files were published in part, gets the other, for
+            // the company that output gave it: the one reading the ticker file that day, or the universe's security
             var cutoff = tickerDate.AddDays(-ReconcileDays);
             var recent = ReadRecentTickerRows(cutoff);
-            var rows = _rows.Select(x => Resolve(x.Key, x.Value, map)).ToList();
-
-            // A recent row only one output holds, as when a run's files were published in part, gets the other
-            var queued = rows.SelectMany(x => x.Files.Select(file => (file, x.Id))).ToHashSet();
-            if (map.Available)
+            foreach (var (ticker, date, row) in recent)
             {
-                foreach (var (ticker, date, row) in recent.Where(x => !queued.Contains((x.Ticker, _identity(x.Row)))))
+                if (map.Reader(ticker, date) is { } reader)
                 {
-                    var key = (ticker, _identity(row));
-                    if (map.Find(ticker, date) != null && _rows.TryAdd(key, new(row, date, null)))
-                    {
-                        rows.Add(Resolve(key, _rows[key], map));
-                    }
+                    var id = _identity(row);
+                    rows.TryAdd((reader.Sid, id), new(new(ticker, row, date.AddDays(-OutputsApartDays), null, reader.Sid), id, reader));
                 }
             }
-            var inRecent = recent.Select(x => (x.Ticker, _identity(x.Row))).ToHashSet();
-            // A universe row's ticker row is dated within two days of it
-            foreach (var (date, line) in ReadUniverse(cutoff.AddDays(3)))
+            foreach (var (date, line) in ReadUniverse(cutoff))
             {
-                var key = (line[1], _identity(line[2]));
-                if (!inRecent.Contains(key) && !queued.Contains(key) && _rows.TryAdd(key, new(line[2], date, date)))
+                if (map.Issuer(line[0]) is { } issuer)
                 {
-                    rows.Add(Resolve(key, _rows[key], map));
+                    var id = _identity(line[2]);
+                    rows.TryAdd((issuer.Sid, id), new(new(line[1], line[2], date.AddDays(-OutputsApartDays), null, issuer.Sid), id, issuer));
                 }
             }
             if (rows.Count == 0)
@@ -125,28 +135,21 @@ namespace QuantConnect.DataProcessing
                 return WritePending([]);
             }
 
-            // A row reaches universe files dated from the day before its ticker row, or the file this queue wrote
-            var from = rows.Where(x => x.Issuer != null)
-                .Select(x => x.Entry.UniverseDate ?? x.Delivered?.AddDays(-1) ?? DateTime.MaxValue)
-                .Append(cutoff.AddDays(-1))
-                .Min();
-            var inUniverse = ReadUniverse(from).Select(x => (Sid: x.Line[0], Id: _identity(x.Line[2]))).ToHashSet();
+            // Both outputs of a row are dated after its map date: a filing's universe row a weekend later at most
+            var inUniverse = ReadUniverse(rows.Values.Min(x => x.From)).Select(x => (Sid: x.Line[0], Id: _identity(x.Line[2]))).ToHashSet();
             bool InUniverse(QueuedRow x) => x.Issuer != null && inUniverse.Contains((x.Issuer.Sid, x.Id));
 
-            // A subscription reads the file of its company's ticker on the row's day, which a rename changes
-            var files = rows.Where(x => x.Delivered == null).ToDictionary(x => x, x => map.FileTicker(x.Issuer, x.Ticker, tickerDate));
-            foreach (var row in files.Where(x => x.Value == null).Select(x => x.Key))
-            {
-                Log.Trace($"QuiverDeliveryQueue.Publish(): {row.Issuer.Sid} is delisted and another company has its ticker, its row is left out of the ticker files: {row.Entry.Row}");
-            }
-            bool Waiting(QueuedRow x) => x.Delivered == null && files[x] != null || x.Issuer == null || !InUniverse(x);
+            // A subscription reads the file of its company's ticker on the row's day; a delisted company has none
+            var files = rows.Values.ToDictionary(x => x, x => x.Issuer == null ? x.Entry.Ticker : x.Issuer.Ticker(tickerDate));
+            bool TickerMissing(QueuedRow x) => files[x] != null && !InTickerFile(x);
+            bool Waiting(QueuedRow x) => x.Issuer == null || TickerMissing(x) || !InUniverse(x);
 
             // Live reads a ticker's rows of a day, and a universe file, once
             if (universeRead || recent.Any(x => x.Date == tickerDate))
             {
-                var waiting = rows.Where(Waiting).ToList();
+                var waiting = rows.Values.Where(Waiting).ToList();
                 Log.Trace($"QuiverDeliveryQueue.Publish(): {tickerDate:yyyyMMdd} is delivered, {waiting.Count} rows wait for the next run");
-                return WritePending(waiting);
+                return WritePending(waiting.Select(x => Pinned(x, InUniverse(x))));
             }
 
             var pending = new List<QueuedRow>();
@@ -154,14 +157,14 @@ namespace QuantConnect.DataProcessing
             try
             {
                 Directory.CreateDirectory(destinationFolder);
-                foreach (var file in files.Where(x => x.Value != null).GroupBy(x => x.Value, x => x.Key))
+                foreach (var file in rows.Values.Where(TickerMissing).GroupBy(x => files[x], x => x))
                 {
                     var name = $"{file.Key.ToLowerInvariant()}.csv";
                     File.WriteAllLines(Path.Combine(destinationFolder, name),
                         ReadLines(Path.Combine(processedFolder, name)).Concat(file.Select(x => $"{tickerDate:yyyyMMdd},{x.Entry.Row}")));
                 }
 
-                foreach (var row in rows)
+                foreach (var row in rows.Values)
                 {
                     var added = row.Issuer != null && !InUniverse(row);
                     if (added)
@@ -169,9 +172,9 @@ namespace QuantConnect.DataProcessing
                         universeAdded.Add($"{row.Issuer.Sid},{row.Issuer.Ticker(universeDate) ?? row.Issuer.LastTicker},{row.Entry.Row}");
                     }
                     // Kept until a run sees both outputs delivered, so a partial publication is completed once
-                    if (added || Waiting(row))
+                    if (Waiting(row))
                     {
-                        pending.Add(added ? row with { Entry = row.Entry with { UniverseDate = universeDate } } : row);
+                        pending.Add(Pinned(row, row.Issuer != null));
                     }
                 }
 
@@ -192,45 +195,44 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// A queued row with its company and where it is delivered
+        /// A queued row with its company
         /// </summary>
-        /// <param name="Issuer">Null when the ticker does not map, or the map files are not available</param>
-        /// <param name="Files">The ticker files that may hold it</param>
-        /// <param name="Delivered">The date of its delivered ticker row</param>
-        private sealed record QueuedRow(string Ticker, string Id, Entry Entry, QuiverIssuer Issuer, HashSet<string> Files, DateTime? Delivered);
-
-        /// <param name="UniverseDate">The universe file this queue last added the row to</param>
-        private sealed record Entry(string Row, DateTime MapDate, DateTime? UniverseDate);
-
-        private QueuedRow Resolve((string Ticker, string Id) key, Entry entry, QuiverEquityMap map)
+        /// <param name="Issuer">Null when the ticker does not map</param>
+        private sealed record QueuedRow(Entry Entry, string Id, QuiverIssuer Issuer)
         {
-            QuiverIssuer issuer = null;
-            if (map.Available)
+            /// <summary>
+            /// The first day either output of the row can be dated
+            /// </summary>
+            public DateTime From => Entry.MapDate.AddDays(-3);
+        }
+
+        /// <param name="Ticker">The ticker the row names its company by</param>
+        /// <param name="MapDate">The date that ticker named the company, or for a recovered row a day before both
+        /// its outputs</param>
+        /// <param name="Labeled">When Quiver labeled the row with the ticker</param>
+        /// <param name="Sid">The security the universe holds the row under, which a later map does not change</param>
+        private sealed record Entry(string Ticker, string Row, DateTime MapDate, DateTime? Labeled, string Sid);
+
+        private static QueuedRow Pinned(QueuedRow row, bool inUniverse) =>
+            inUniverse ? row with { Entry = row.Entry with { Sid = row.Issuer.Sid } } : row;
+
+        /// <summary>
+        /// Whether the row is delivered to the file its company's subscription reads on the delivered row's day
+        /// </summary>
+        private bool InTickerFile(QueuedRow row)
+        {
+            if (row.Issuer == null)
             {
-                try
-                {
-                    issuer = map.Find(key.Ticker, entry.MapDate);
-                }
-                catch (Exception e)
-                {
-                    Log.Error(e, $"QuiverDeliveryQueue.Publish(): Could not map {key.Ticker} on {entry.MapDate:yyyyMMdd}, its row stays pending");
-                }
+                return TickerFile(row.Entry.Ticker).TryGetValue(row.Id, out var dates) && dates.Any(x => x >= row.From);
             }
-            // A renamed company's row may be in the file of any of its tickers since, or of its last one past its delisting
-            HashSet<string> files = [key.Ticker];
-            if (issuer != null)
-            {
-                files.UnionWith(issuer.Tickers(entry.MapDate));
-                files.Add(issuer.LastTicker);
-            }
-            var delivered = files.Select(x => TickerFile(x).TryGetValue(key.Id, out var date) ? date : (DateTime?)null).Min();
-            return new(key.Ticker, key.Id, entry, issuer, files, delivered);
+            return row.Issuer.Tickers(row.From).Append(row.Entry.Ticker).Distinct().Any(ticker =>
+                TickerFile(ticker).TryGetValue(row.Id, out var dates) && dates.Any(x => x >= row.From && row.Issuer.Ticker(x) == ticker));
         }
 
         /// <summary>
-        /// The delivered rows of a ticker file, by their identity, with their date
+        /// The delivered rows of a ticker file, by their identity, with their dates
         /// </summary>
-        private Dictionary<string, DateTime> TickerFile(string ticker)
+        private Dictionary<string, List<DateTime>> TickerFile(string ticker)
         {
             if (!_tickerFiles.TryGetValue(ticker, out var rows))
             {
@@ -240,7 +242,12 @@ namespace QuantConnect.DataProcessing
                     var comma = line.IndexOf(',');
                     if (comma > 0 && TryParseDate(line[..comma], out var date))
                     {
-                        rows.TryAdd(_identity(line[(comma + 1)..]), date);
+                        var id = _identity(line[(comma + 1)..]);
+                        if (!rows.TryGetValue(id, out var dates))
+                        {
+                            rows[id] = dates = [];
+                        }
+                        dates.Add(date);
                     }
                 }
             }
@@ -327,7 +334,7 @@ namespace QuantConnect.DataProcessing
             try
             {
                 File.WriteAllLines(Path.Combine(Directory.CreateDirectory(destinationFolder).FullName, PendingFileName),
-                    rows.Select(x => $"{x.Entry.MapDate:yyyyMMdd},{x.Entry.UniverseDate:yyyyMMdd},{x.Ticker},{x.Entry.Row}").OrderBy(x => x, StringComparer.Ordinal));
+                    rows.Select(x => $"{x.Entry.MapDate:yyyyMMdd},{x.Entry.Labeled:yyyyMMdd},{x.Entry.Sid},{x.Entry.Ticker},{x.Entry.Row}").OrderBy(x => x, StringComparer.Ordinal));
             }
             catch (Exception e)
             {

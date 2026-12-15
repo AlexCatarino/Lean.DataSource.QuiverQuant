@@ -29,8 +29,8 @@ namespace QuantConnect.DataProcessing
     /// </summary>
     public class QuiverEquityMap
     {
-        // One provider per map file set: a provider is never released, so a long replay must not create one a day
-        private static readonly Dictionary<string, MapFileResolver> _resolvers = [];
+        // One index per map file set: a provider is never released, so a long replay must not create one a day
+        private static readonly Dictionary<string, Index> _indexes = [];
 
         /// <summary>
         /// The days after a company's delisting that a row may still name it: filings follow a merger's close by days,
@@ -38,17 +38,16 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         public const int DelistedGraceDays = 30;
 
-        private readonly MapFileResolver _resolver;
-        private readonly Dictionary<(string, DateTime), QuiverIssuer> _cache = [];
+        private readonly Index _index;
 
         /// <summary>
         /// Whether map files were found: without them no ticker maps, and none is known to be unmapped
         /// </summary>
-        public bool Available => _resolver != null;
+        public bool Available => _index != null;
 
-        private QuiverEquityMap(MapFileResolver resolver)
+        private QuiverEquityMap(Index index)
         {
-            _resolver = resolver;
+            _index = index;
         }
 
         /// <summary>
@@ -60,72 +59,114 @@ namespace QuantConnect.DataProcessing
             var zip = Directory.Exists(folder) ? new DirectoryInfo(folder).GetFiles("*.zip").MaxBy(x => x.Name) : null;
             if (zip == null)
             {
-                Log.Trace("QuiverEquityMap.Load(): Map files not available, universe rows stay pending");
+                Log.Trace("QuiverEquityMap.Load(): Map files not available, rows stay pending");
                 return new QuiverEquityMap(null);
             }
             try
             {
                 var key = $"{zip.FullName}|{zip.Length}|{zip.LastWriteTimeUtc.Ticks}";
-                if (!_resolvers.TryGetValue(key, out var resolver))
+                if (!_indexes.TryGetValue(key, out var index))
                 {
                     IMapFileProvider provider = new LocalZipMapFileProvider();
                     provider.Initialize(new DefaultDataProvider());
-                    _resolvers[key] = resolver = provider.Get(AuxiliaryDataKey.EquityUsa);
+                    _indexes[key] = index = new Index(provider.Get(AuxiliaryDataKey.EquityUsa));
                 }
-                return new QuiverEquityMap(resolver);
+                return new QuiverEquityMap(index);
             }
             catch (Exception e)
             {
-                Log.Error(e, "QuiverEquityMap.Load(): Map files could not be read, universe rows stay pending");
+                Log.Error(e, "QuiverEquityMap.Load(): Map files could not be read, rows stay pending");
                 return new QuiverEquityMap(null);
             }
         }
 
         /// <summary>
-        /// The issuer a ticker named on a date
+        /// The issuer a ticker named on a date: the company using it then, as Lean resolves it, else the one delisted
+        /// <see cref="DelistedGraceDays"/> before at most, else the first to use it by <paramref name="labeled"/>, else
+        /// the one that left it if still listed
         /// </summary>
-        /// <returns>Null when the ticker named no listed equity then, or one delisted over <see cref="DelistedGraceDays"/>
-        /// before</returns>
+        /// <param name="ticker">The ticker the row names its company by</param>
+        /// <param name="date">The row's own date</param>
+        /// <param name="labeled">When Quiver last labeled the row, its upload: a later company of the ticker cannot be
+        /// the one it means</param>
         /// <exception cref="InvalidOperationException">The map files are not available</exception>
-        public QuiverIssuer Find(string ticker, DateTime date)
+        public QuiverIssuer Find(string ticker, DateTime date, DateTime? labeled = null)
         {
-            if (_resolver == null)
+            if (_index == null)
             {
                 throw new InvalidOperationException("No map files");
             }
-            if (!_cache.TryGetValue((ticker, date), out var issuer))
+            if (!_index.Uses.TryGetValue(ticker.ToUpperInvariant(), out var uses))
             {
-                var mapFile = _resolver.ResolveMapFile(ticker, date);
-                // Map files start in 1998: an earlier first date is no listing
-                if (mapFile.Any() && mapFile.FirstDate.Year >= 1998 && mapFile.DelistingDate >= date.AddDays(-DelistedGraceDays))
-                {
-                    var sid = SecurityIdentifier.GenerateEquity(mapFile.FirstDate, mapFile.FirstTicker, Market.USA);
-                    issuer = new QuiverIssuer(sid.ToString(), mapFile);
-                }
-                _cache[(ticker, date)] = issuer;
+                return null;
             }
-            return issuer;
+            var current = uses.Where(x => x.From <= date && date <= x.To).Select(x => x.Issuer).ToList();
+            if (current.Count > 0)
+            {
+                // Several map files can hold a ticker at once, as a when-issued one: a subscription gets Lean's choice
+                var resolved = _index.Resolver.ResolveMapFile(ticker, date);
+                return current.FirstOrDefault(x => x.MapFile.Permtick == resolved.Permtick) ?? current[0];
+            }
+            // A row names a company delisted days before: a filing follows a merger's close
+            var former = uses.Where(x => x.To < date).MaxBy(x => x.To);
+            if (former?.To >= date.AddDays(-DelistedGraceDays) && former.To == former.Issuer.MapFile.DelistingDate)
+            {
+                return former.Issuer;
+            }
+            // Quiver relabels a past row with the ticker its company took since, or keeps a renamed company's old one
+            if (labeled is { } until && uses.Where(x => x.From > date && x.From <= until).MinBy(x => x.From) is { } next)
+            {
+                return next.Issuer;
+            }
+            return former?.Issuer.MapFile.DelistingDate > date ? former.Issuer : null;
         }
 
         /// <summary>
-        /// The ticker file a subscription to a row's company reads on a date, null when none can take it: past its
-        /// delisting the company's last ticker, unless another company has it then
+        /// The issuer of a security identifier, null when no map file has it
         /// </summary>
-        /// <param name="issuer">The row's company, null when its ticker does not map</param>
-        /// <param name="ticker">The ticker the row names its company by</param>
-        /// <param name="date">The row's date in the ticker file</param>
-        public string FileTicker(QuiverIssuer issuer, string ticker, DateTime date)
+        public QuiverIssuer Issuer(string sid) =>
+            (_index ?? throw new InvalidOperationException("No map files")).BySid.GetValueOrDefault(sid);
+
+        /// <summary>
+        /// The issuer whose subscription reads a ticker's file on a date, null when none does
+        /// </summary>
+        public QuiverIssuer Reader(string ticker, DateTime date) =>
+            Find(ticker, date) is { } issuer && issuer.Ticker(date) == ticker.ToUpperInvariant() ? issuer : null;
+
+        private sealed record Use(QuiverIssuer Issuer, DateTime From, DateTime To);
+
+        private sealed class Index
         {
-            if (issuer == null)
+            public Dictionary<string, List<Use>> Uses { get; } = [];
+            public Dictionary<string, QuiverIssuer> BySid { get; } = [];
+            public MapFileResolver Resolver { get; }
+
+            public Index(MapFileResolver resolver)
             {
-                return ticker;
+                Resolver = resolver;
+                foreach (var mapFile in resolver)
+                {
+                    // Map files start in 1998: an earlier first date is no listing
+                    if (!mapFile.Any() || mapFile.FirstDate.Year < 1998)
+                    {
+                        continue;
+                    }
+                    var issuer = new QuiverIssuer(SecurityIdentifier.GenerateEquity(mapFile.FirstDate, mapFile.FirstTicker, Market.USA).ToString(), mapFile);
+                    BySid[issuer.Sid] = issuer;
+                    // A row's ticker is used from the day after the previous row through the row's date
+                    var from = mapFile.FirstDate;
+                    foreach (var row in mapFile)
+                    {
+                        var ticker = row.MappedSymbol.ToUpperInvariant();
+                        if (!Uses.TryGetValue(ticker, out var uses))
+                        {
+                            Uses[ticker] = uses = [];
+                        }
+                        uses.Add(new(issuer, from, row.Date));
+                        from = row.Date.AddDays(1);
+                    }
+                }
             }
-            if (issuer.Ticker(date) is { } current)
-            {
-                return current;
-            }
-            var last = issuer.LastTicker;
-            return Find(last, date) is { } other && other.Sid != issuer.Sid ? null : last;
         }
     }
 
@@ -149,6 +190,6 @@ namespace QuantConnect.DataProcessing
         /// The tickers of the equity from a date on
         /// </summary>
         public IEnumerable<string> Tickers(DateTime from) =>
-            MapFile.Where(x => x.Date >= from).Select(x => x.MappedSymbol.ToUpperInvariant());
+            MapFile.Where(x => x.Date >= from).Select(x => x.MappedSymbol.ToUpperInvariant()).Distinct();
     }
 }

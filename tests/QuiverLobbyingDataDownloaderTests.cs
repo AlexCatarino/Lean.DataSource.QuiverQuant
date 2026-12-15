@@ -283,6 +283,37 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void RenamedCompanysRecordIsDeliveredOncePastTheWindow()
+        {
+            // LRAD becomes GNSS on 10-23, the day after the record's ticker row
+            AddMapFile("lrad", "19980102,lrad", "20191022,lrad", "20501231,gnss");
+            Run("20191023", Record("DEF", "2019-10-21").Replace("AAPL", "LRAD"));
+            StringAssert.StartsWith("20191022,", Read("lrad.csv").Single());
+            StringAssert.StartsWith("LRAD R735QTJ8XC9X,GNSS,", Read(Path.Combine("universe", "20191023.csv")).Single());
+            Publish();
+
+            RunDaily("20191024", "20191215");
+            Assert.IsFalse(File.Exists(Path.Combine(_processed, "gnss.csv")));
+            Assert.AreEqual(1, DeliveredUniverse().Count(x => x.Contains(",DEF,")));
+        }
+
+        [Test]
+        public void ReusedTickersRecordStaysTheOldCompanysPastTheWindow()
+        {
+            // Chubb traded as CB until 01-14; ACE takes CB on 01-15
+            AddMapFile("cb", "19980102,cb", "20160114,cb");
+            AddMapFile("ace", "19980102,ace", "20160114,ace", "20501231,cb");
+            Run("20160116", Record("INS", "2016-01-14").Replace("AAPL", "CB"));
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv").Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
+            StringAssert.StartsWith("CB R735QTJ8XC9X,CB,", Read(Path.Combine("universe", "20160118.csv")).Single());
+            Publish();
+
+            RunDaily("20160117", "20160310");
+            Assert.IsFalse(File.Exists(Path.Combine(_processed, "cb.csv")));
+            CollectionAssert.AreEqual(new[] { "CB R735QTJ8XC9X" }, DeliveredUniverse().Where(x => x.Contains(",INS,")).Select(x => x.Split(',')[0]));
+        }
+
+        [Test]
         public void RenamedCompanysRecordGoesToTheFileItsSubscriptionReadsOnDelivery()
         {
             // CEIX is renamed CNR on 01-16, after the filing and before the delivery
@@ -372,6 +403,21 @@ namespace QuantConnect.DataLibrary.Tests
             var date = DateTime.ParseExact(availableDate, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
             Assert.IsTrue(downloader.Flush(date));
         }
+
+        /// <summary>
+        /// Daily runs, each published, whose response has only an unrelated record
+        /// </summary>
+        private void RunDaily(string first, string last)
+        {
+            var end = DateTime.ParseExact(last, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+            for (var date = DateTime.ParseExact(first, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture); date <= end; date = date.AddDays(1))
+            {
+                Run($"{date:yyyyMMdd}", Record("UNR", $"{date.AddDays(-2):yyyy-MM-dd}").Replace("AAPL", "UWHR"));
+                Publish();
+            }
+        }
+
+        private string[] DeliveredUniverse() => Directory.GetFiles(Path.Combine(_processed, "universe")).SelectMany(File.ReadAllLines).ToArray();
 
         private void Deliver(string name, params string[] lines) => File.WriteAllLines(Path.Combine(_processed, name), lines);
 
