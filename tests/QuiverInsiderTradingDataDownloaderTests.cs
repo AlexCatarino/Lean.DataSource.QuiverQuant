@@ -212,6 +212,46 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void SampleFilesReadWithTheReaders()
+        {
+            var folder = SampleFolder("insidertrading");
+            var config = new SubscriptionDataConfig(typeof(QuiverInsiderTrading), Symbol.Create("AAPL", SecurityType.Base, Market.USA),
+                Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var rows = 0;
+            foreach (var file in Directory.GetFiles(folder, "*.csv"))
+            {
+                foreach (var line in File.ReadAllLines(file))
+                {
+                    Assert.IsNotEmpty(((QuiverInsiderTrading)new QuiverInsiderTrading().Reader(config, line, DateTime.Today, false)).Name, line);
+                    rows++;
+                }
+            }
+            foreach (var file in Directory.GetFiles(Path.Combine(folder, "universe"), "*.csv"))
+            {
+                foreach (var line in File.ReadAllLines(file))
+                {
+                    Assert.IsNotEmpty(((QuiverInsiderTradingUniverse)new QuiverInsiderTradingUniverse().Reader(null, line, DateTime.Today, false)).Name, line);
+                    rows++;
+                }
+            }
+            Assert.Greater(rows, 0);
+        }
+
+        /// <summary>
+        /// The repository's sample files of a dataset
+        /// </summary>
+        private static string SampleFolder(string dataset)
+        {
+            var directory = new DirectoryInfo(TestContext.CurrentContext.TestDirectory);
+            while (directory != null && !Directory.Exists(Path.Combine(directory.FullName, "output", "alternative", "quiver", dataset)))
+            {
+                directory = directory.Parent;
+            }
+            Assert.IsNotNull(directory, "No sample folder");
+            return Path.Combine(directory.FullName, "output", "alternative", "quiver", dataset);
+        }
+
+        [Test]
         public void WeekendRowsGoToMondaysUniverseFile()
         {
             var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 12, 1, 0, 0));
