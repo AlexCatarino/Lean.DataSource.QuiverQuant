@@ -18,21 +18,23 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using QuantConnect.Data.Auxiliary;
-using QuantConnect.Interfaces;
-using QuantConnect.Lean.Engine.DataFeeds;
+using System.Text;
 using QuantConnect.Logging;
 
 namespace QuantConnect.DataProcessing
 {
     /// <summary>
     /// Publishes a dataset's fetched rows once each, to its ticker files and its universe, in files live has not read.
-    /// A row a run cannot publish yet (a second run on a day, a ticker that does not map yet) stays in the dataset's
-    /// pending file until both delivered outputs hold it, so a later run publishes it whatever its fetch window.
+    /// A row a run cannot publish yet (a second run on a day, a ticker that does not map yet, map files missing) stays
+    /// in the dataset's pending file until both delivered outputs hold it, so a later run publishes it whatever its
+    /// fetch window. A recent delivered ticker row the universe lacks, as after a partial publication, is added to it.
     /// </summary>
+    /// <param name="destinationFolder">The folder the run writes</param>
+    /// <param name="processedFolder">The folder of the delivered files</param>
+    /// <param name="identity">What identifies a row when Quiver re-uploads it, the whole row by default</param>
     /// <remarks>Rows are a ticker file's line without its first column, the day it becomes available, and a
-    /// universe file's line without its first column, the security</remarks>
-    public class QuiverDeliveryQueue(string destinationFolder, string processedFolder)
+    /// universe file's line without its first two columns, the security and its ticker</remarks>
+    public class QuiverDeliveryQueue(string destinationFolder, string processedFolder, Func<string, string> identity = null)
     {
         /// <summary>
         /// The dataset's file of rows not yet in both delivered outputs: no ticker file, since a ticker has no '_'
@@ -40,116 +42,136 @@ namespace QuantConnect.DataProcessing
         public const string PendingFileName = "_pending.csv";
 
         /// <summary>
-        /// The days a row whose ticker does not map stays pending, counted from the date it is mapped on
+        /// The days of delivered ticker rows a run checks against the universe
         /// </summary>
-        public const int PendingDays = 90;
+        public const int ReconcileDays = 30;
 
-        // Each row's date to map its ticker on, the earliest seen
-        private readonly Dictionary<(string Ticker, string Row), DateTime> _rows = [];
-
-        /// <summary>
-        /// The number of rows queued, pending ones included once <see cref="Publish"/> read them
-        /// </summary>
-        public int Count => _rows.Count;
+        private readonly Func<string, string> _identity = identity ?? (x => x);
+        private readonly Dictionary<(string Ticker, string Id), Entry> _rows = [];
+        private readonly Dictionary<string, Dictionary<string, DateTime>> _tickerFiles = [];
 
         /// <summary>
         /// Queues a fetched row
         /// </summary>
-        /// <param name="ticker">The ticker, as its file is named</param>
+        /// <param name="ticker">The ticker the row names its company by</param>
         /// <param name="row">The row without the day it becomes available</param>
         /// <param name="mapDate">The date the ticker named the company: the row's own date, never its delivery</param>
-        public void Add(string ticker, string row, DateTime mapDate)
+        public void Add(string ticker, string row, DateTime mapDate) => Add(ticker, row, mapDate.Date, null);
+
+        private void Add(string ticker, string row, DateTime mapDate, DateTime? universeDate)
         {
-            var key = (ticker, row);
-            if (!_rows.TryGetValue(key, out var date) || mapDate < date)
+            var key = (ticker, _identity(row));
+            if (!_rows.TryGetValue(key, out var entry))
             {
-                _rows[key] = mapDate.Date;
+                _rows[key] = new(row, mapDate, universeDate);
+                return;
             }
+            // A row Quiver lists twice is published once, as its earliest copy
+            var earlier = mapDate < entry.MapDate;
+            _rows[key] = new(earlier ? row : entry.Row, earlier ? mapDate : entry.MapDate, entry.UniverseDate ?? universeDate);
         }
 
         /// <summary>
-        /// Appends to the ticker files the queued rows they do not hold, dated <paramref name="tickerDate"/>, adds to
-        /// the universe file of <paramref name="universeDate"/> the rows of mapped tickers no universe file holds,
-        /// and writes the pending file.
+        /// Appends the queued rows no delivered ticker file holds, dated <paramref name="tickerDate"/>, to the file a
+        /// subscription to their company reads then, adds to the universe file of <paramref name="universeDate"/>
+        /// the rows of mapped tickers no universe file holds, and writes the pending file.
         /// </summary>
         /// <param name="tickerDate">The first column of the rows this run adds to ticker files</param>
         /// <param name="universeDate">The universe file this run adds to</param>
         /// <param name="universeRead">Whether live may have read that universe file already</param>
-        /// <param name="resolve">The security of a ticker on a date, null when it does not map</param>
+        /// <param name="map">The US Equity map files</param>
         /// <returns>False when a file could not be written</returns>
-        public bool Publish(DateTime tickerDate, DateTime universeDate, bool universeRead, Func<string, DateTime, string> resolve)
+        public bool Publish(DateTime tickerDate, DateTime universeDate, bool universeRead, QuiverEquityMap map)
         {
             foreach (var line in ReadLines(Path.Combine(processedFolder, PendingFileName)))
             {
-                var parts = line.Split(',', 3);
-                if (parts.Length == 3 && DateTime.TryParseExact(parts[0], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var mapDate))
+                var parts = line.Split(',', 4);
+                if (parts.Length == 4 && TryParseDate(parts[0], out var mapDate))
                 {
-                    Add(parts[1], parts[2], mapDate);
+                    Add(parts[2], parts[3], mapDate, TryParseDate(parts[1], out var date) ? date : null);
                 }
             }
-            if (_rows.Count == 0)
+
+            // Only delivered files count: a failed run's output is not published
+            var cutoff = tickerDate.AddDays(-ReconcileDays);
+            var recent = ReadRecentTickerRows(cutoff);
+            var rows = _rows.Select(x => Resolve(x.Key, x.Value, map)).ToList();
+
+            // A recent row only one output holds, as when a run's files were published in part, gets the other
+            var queued = rows.SelectMany(x => x.Files.Select(file => (file, x.Id))).ToHashSet();
+            if (map.Available)
+            {
+                foreach (var (ticker, date, row) in recent.Where(x => !queued.Contains((x.Ticker, _identity(x.Row)))))
+                {
+                    var key = (ticker, _identity(row));
+                    if (map.Find(ticker, date) != null && _rows.TryAdd(key, new(row, date, null)))
+                    {
+                        rows.Add(Resolve(key, _rows[key], map));
+                    }
+                }
+            }
+            var inRecent = recent.Select(x => (x.Ticker, _identity(x.Row))).ToHashSet();
+            // A universe row's ticker row is dated within two days of it
+            foreach (var (date, line) in ReadUniverse(cutoff.AddDays(3)))
+            {
+                var key = (line[1], _identity(line[2]));
+                if (!inRecent.Contains(key) && !queued.Contains(key) && _rows.TryAdd(key, new(line[2], date, date)))
+                {
+                    rows.Add(Resolve(key, _rows[key], map));
+                }
+            }
+            if (rows.Count == 0)
             {
                 return WritePending([]);
             }
 
-            // Only delivered files count: a failed run's output is not published
-            var tickerFiles = _rows.Keys.Select(x => x.Ticker).Distinct()
-                .ToDictionary(x => x, x => ReadLines(Path.Combine(processedFolder, $"{x.ToLowerInvariant()}.csv")));
-            var inTickerFile = tickerFiles.SelectMany(x => x.Value.Select(line => (x.Key, Identity(line)))).ToHashSet();
-            // A row reaches universe files dated from the day its ticker is mapped on
-            var firstDate = $"{_rows.Values.Min():yyyyMMdd}";
-            var universeFolder = Path.Combine(processedFolder, "universe");
-            var inUniverse = Directory.Exists(universeFolder)
-                ? Directory.EnumerateFiles(universeFolder, "*.csv")
-                    .Where(x => string.CompareOrdinal(Path.GetFileNameWithoutExtension(x), firstDate) >= 0)
-                    .SelectMany(ReadLines)
-                    .Select(Identity)
-                    .ToHashSet()
-                : [];
-            bool Delivered((string Ticker, string Row) x) => inTickerFile.Contains(x) && inUniverse.Contains($"{x.Ticker},{x.Row}");
+            // A row reaches universe files dated from the day before its ticker row, or the file this queue wrote
+            var from = rows.Where(x => x.Issuer != null)
+                .Select(x => x.Entry.UniverseDate ?? x.Delivered?.AddDays(-1) ?? DateTime.MaxValue)
+                .Append(cutoff.AddDays(-1))
+                .Min();
+            var inUniverse = ReadUniverse(from).Select(x => (Sid: x.Line[0], Id: _identity(x.Line[2]))).ToHashSet();
+            bool InUniverse(QueuedRow x) => x.Issuer != null && inUniverse.Contains((x.Issuer.Sid, x.Id));
+
+            // A subscription reads the file of its company's ticker on the row's day, which a rename changes
+            var files = rows.Where(x => x.Delivered == null).ToDictionary(x => x, x => map.FileTicker(x.Issuer, x.Ticker, tickerDate));
+            foreach (var row in files.Where(x => x.Value == null).Select(x => x.Key))
+            {
+                Log.Trace($"QuiverDeliveryQueue.Publish(): {row.Issuer.Sid} is delisted and another company has its ticker, its row is left out of the ticker files: {row.Entry.Row}");
+            }
+            bool Waiting(QueuedRow x) => x.Delivered == null && files[x] != null || x.Issuer == null || !InUniverse(x);
 
             // Live reads a ticker's rows of a day, and a universe file, once
-            if (universeRead || tickerFiles.Values.Any(lines => lines.Any(x => x.StartsWith($"{tickerDate:yyyyMMdd},", StringComparison.Ordinal))))
+            if (universeRead || recent.Any(x => x.Date == tickerDate))
             {
-                var waiting = _rows.Where(x => !Delivered(x.Key)).ToList();
+                var waiting = rows.Where(Waiting).ToList();
                 Log.Trace($"QuiverDeliveryQueue.Publish(): {tickerDate:yyyyMMdd} is delivered, {waiting.Count} rows wait for the next run");
                 return WritePending(waiting);
             }
 
+            var pending = new List<QueuedRow>();
             var universeAdded = new List<string>();
-            var pending = new List<KeyValuePair<(string Ticker, string Row), DateTime>>();
             try
             {
                 Directory.CreateDirectory(destinationFolder);
-                foreach (var group in _rows.GroupBy(x => x.Key.Ticker))
+                foreach (var file in files.Where(x => x.Value != null).GroupBy(x => x.Value, x => x.Key))
                 {
-                    var ticker = group.Key;
-                    var added = group.Where(x => !inTickerFile.Contains(x.Key)).Select(x => $"{tickerDate:yyyyMMdd},{x.Key.Row}").ToList();
-                    if (added.Count > 0)
-                    {
-                        File.WriteAllLines(Path.Combine(destinationFolder, $"{ticker.ToLowerInvariant()}.csv"), tickerFiles[ticker].Concat(added));
-                    }
+                    var name = $"{file.Key.ToLowerInvariant()}.csv";
+                    File.WriteAllLines(Path.Combine(destinationFolder, name),
+                        ReadLines(Path.Combine(processedFolder, name)).Concat(file.Select(x => $"{tickerDate:yyyyMMdd},{x.Entry.Row}")));
+                }
 
-                    foreach (var row in group)
+                foreach (var row in rows)
+                {
+                    var added = row.Issuer != null && !InUniverse(row);
+                    if (added)
                     {
-                        if (Delivered(row.Key))
-                        {
-                            continue;
-                        }
-                        // Kept until a run sees both outputs delivered, so a partial publication is completed once
-                        if (!inUniverse.Contains($"{ticker},{row.Key.Row}"))
-                        {
-                            if (resolve(ticker, row.Value) is { } sid)
-                            {
-                                universeAdded.Add($"{sid},{ticker},{row.Key.Row}");
-                            }
-                            else if (row.Value < tickerDate.AddDays(-PendingDays))
-                            {
-                                Log.Trace($"QuiverDeliveryQueue.Publish(): {ticker} has not mapped in {PendingDays} days, its row is left out of the universe: {row.Key.Row}");
-                                continue;
-                            }
-                        }
-                        pending.Add(row);
+                        universeAdded.Add($"{row.Issuer.Sid},{row.Issuer.Ticker(universeDate) ?? row.Issuer.LastTicker},{row.Entry.Row}");
+                    }
+                    // Kept until a run sees both outputs delivered, so a partial publication is completed once
+                    if (added || Waiting(row))
+                    {
+                        pending.Add(added ? row with { Entry = row.Entry with { UniverseDate = universeDate } } : row);
                     }
                 }
 
@@ -157,7 +179,7 @@ namespace QuantConnect.DataProcessing
                 {
                     var name = $"{universeDate:yyyyMMdd}.csv";
                     // A file dated after the run's day may be delivered already; live has not read it yet
-                    var lines = ReadLines(Path.Combine(universeFolder, name)).Concat(universeAdded).Distinct().OrderBy(x => x, StringComparer.Ordinal);
+                    var lines = ReadLines(Path.Combine(processedFolder, "universe", name)).Concat(universeAdded).Distinct().OrderBy(x => x, StringComparer.Ordinal);
                     File.WriteAllLines(Path.Combine(Directory.CreateDirectory(Path.Combine(destinationFolder, "universe")).FullName, name), lines);
                 }
             }
@@ -170,48 +192,142 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// The security of a US Equity ticker on a date, or null when it does not map then or no map files are found.
-        /// Map files are read only when the data folder has them, so a run without them still writes its ticker files.
+        /// A queued row with its company and where it is delivered
         /// </summary>
-        public static Func<string, DateTime, string> EquityResolver()
-        {
-            if (!Directory.Exists(Path.Combine(Globals.DataFolder, "equity", "usa", "map_files")))
-            {
-                Log.Trace("QuiverDeliveryQueue.EquityResolver(): Map files not available, universe rows stay pending");
-                return (_, _) => null;
-            }
+        /// <param name="Issuer">Null when the ticker does not map, or the map files are not available</param>
+        /// <param name="Files">The ticker files that may hold it</param>
+        /// <param name="Delivered">The date of its delivered ticker row</param>
+        private sealed record QueuedRow(string Ticker, string Id, Entry Entry, QuiverIssuer Issuer, HashSet<string> Files, DateTime? Delivered);
 
-            IMapFileProvider mapFileProvider = new LocalZipMapFileProvider();
-            mapFileProvider.Initialize(new DefaultDataProvider());
-            var cache = new Dictionary<(string, DateTime), string>();
-            return (ticker, date) =>
+        /// <param name="UniverseDate">The universe file this queue last added the row to</param>
+        private sealed record Entry(string Row, DateTime MapDate, DateTime? UniverseDate);
+
+        private QueuedRow Resolve((string Ticker, string Id) key, Entry entry, QuiverEquityMap map)
+        {
+            QuiverIssuer issuer = null;
+            if (map.Available)
             {
-                if (!cache.TryGetValue((ticker, date), out var sid))
+                try
                 {
-                    try
-                    {
-                        var security = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, date);
-                        sid = security.Date == SecurityIdentifier.DefaultDate || security.ToString().Contains(" 2T", StringComparison.Ordinal)
-                            ? null
-                            : security.ToString();
-                    }
-                    catch (Exception e)
-                    {
-                        Log.Error(e, $"QuiverDeliveryQueue.EquityResolver(): Could not map {ticker} on {date:yyyyMMdd}");
-                        sid = null;
-                    }
-                    cache[(ticker, date)] = sid;
+                    issuer = map.Find(key.Ticker, entry.MapDate);
                 }
-                return sid;
-            };
+                catch (Exception e)
+                {
+                    Log.Error(e, $"QuiverDeliveryQueue.Publish(): Could not map {key.Ticker} on {entry.MapDate:yyyyMMdd}, its row stays pending");
+                }
+            }
+            // A renamed company's row may be in the file of any of its tickers since, or of its last one past its delisting
+            HashSet<string> files = [key.Ticker];
+            if (issuer != null)
+            {
+                files.UnionWith(issuer.Tickers(entry.MapDate));
+                files.Add(issuer.LastTicker);
+            }
+            var delivered = files.Select(x => TickerFile(x).TryGetValue(key.Id, out var date) ? date : (DateTime?)null).Min();
+            return new(key.Ticker, key.Id, entry, issuer, files, delivered);
         }
 
-        private bool WritePending(IEnumerable<KeyValuePair<(string Ticker, string Row), DateTime>> rows)
+        /// <summary>
+        /// The delivered rows of a ticker file, by their identity, with their date
+        /// </summary>
+        private Dictionary<string, DateTime> TickerFile(string ticker)
+        {
+            if (!_tickerFiles.TryGetValue(ticker, out var rows))
+            {
+                _tickerFiles[ticker] = rows = [];
+                foreach (var line in ReadLines(Path.Combine(processedFolder, $"{ticker.ToLowerInvariant()}.csv")))
+                {
+                    var comma = line.IndexOf(',');
+                    if (comma > 0 && TryParseDate(line[..comma], out var date))
+                    {
+                        rows.TryAdd(_identity(line[(comma + 1)..]), date);
+                    }
+                }
+            }
+            return rows;
+        }
+
+        /// <summary>
+        /// The delivered universe rows dated from a day: security, ticker and row
+        /// </summary>
+        private IEnumerable<(DateTime Date, string[] Line)> ReadUniverse(DateTime from)
+        {
+            var folder = Path.Combine(processedFolder, "universe");
+            if (!Directory.Exists(folder))
+            {
+                yield break;
+            }
+            foreach (var path in Directory.EnumerateFiles(folder, "*.csv"))
+            {
+                if (TryParseDate(Path.GetFileNameWithoutExtension(path), out var date) && date >= from)
+                {
+                    foreach (var line in ReadLines(path).Select(x => x.Split(',', 3)).Where(x => x.Length == 3))
+                    {
+                        yield return (date, line);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// The delivered ticker rows dated from a day
+        /// </summary>
+        private List<(string Ticker, DateTime Date, string Row)> ReadRecentTickerRows(DateTime from)
+        {
+            List<(string, DateTime, string)> recent = [];
+            if (!Directory.Exists(processedFolder))
+            {
+                return recent;
+            }
+            foreach (var path in Directory.EnumerateFiles(processedFolder, "*.csv"))
+            {
+                var ticker = Path.GetFileNameWithoutExtension(path).ToUpperInvariant();
+                if (ticker.StartsWith('_'))
+                {
+                    continue;
+                }
+                foreach (var line in ReadTail(path, from))
+                {
+                    var comma = line.IndexOf(',');
+                    if (comma > 0 && TryParseDate(line[..comma], out var date) && date >= from)
+                    {
+                        recent.Add((ticker, date, line[(comma + 1)..]));
+                    }
+                }
+            }
+            return recent;
+        }
+
+        /// <summary>
+        /// The last lines of a file, back past the first one dated before a day: a run appends the rows of its day
+        /// </summary>
+        private static List<string> ReadTail(string path, DateTime from)
+        {
+            const int chunk = 1 << 16;
+            using (var stream = File.OpenRead(path))
+            {
+                if (stream.Length > chunk)
+                {
+                    stream.Seek(-chunk, SeekOrigin.End);
+                    var buffer = new byte[chunk];
+                    stream.ReadExactly(buffer);
+                    // The chunk may start inside a line
+                    List<string> lines = [.. Encoding.UTF8.GetString(buffer).Split('\n').Skip(1).Select(x => x.TrimEnd('\r')).Where(x => x.Length > 0)];
+                    if (lines.Count > 0 && TryParseDate(lines[0].Split(',')[0], out var first) && first < from)
+                    {
+                        return lines;
+                    }
+                }
+            }
+            return ReadLines(path);
+        }
+
+        private bool WritePending(IEnumerable<QueuedRow> rows)
         {
             try
             {
                 File.WriteAllLines(Path.Combine(Directory.CreateDirectory(destinationFolder).FullName, PendingFileName),
-                    rows.Select(x => $"{x.Value:yyyyMMdd},{x.Key.Ticker},{x.Key.Row}").OrderBy(x => x, StringComparer.Ordinal));
+                    rows.Select(x => $"{x.Entry.MapDate:yyyyMMdd},{x.Entry.UniverseDate:yyyyMMdd},{x.Ticker},{x.Entry.Row}").OrderBy(x => x, StringComparer.Ordinal));
             }
             catch (Exception e)
             {
@@ -221,12 +337,10 @@ namespace QuantConnect.DataProcessing
             return true;
         }
 
+        private static bool TryParseDate(string value, out DateTime date) =>
+            DateTime.TryParseExact(value, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+
         private static List<string> ReadLines(string path) =>
             File.Exists(path) ? [.. File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
-
-        /// <summary>
-        /// A line without its first column
-        /// </summary>
-        private static string Identity(string line) => line[(line.IndexOf(',') + 1)..];
     }
 }

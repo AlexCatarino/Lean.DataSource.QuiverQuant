@@ -283,11 +283,37 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void RenamedCompanysRecordGoesToTheFileItsSubscriptionReadsOnDelivery()
+        {
+            // CEIX is renamed CNR on 01-16, after the filing and before the delivery
+            AddMapFile("cnr", "19980102,ceix", "20250115,ceix", "20501231,cnr");
+            var record = Record("ENV", "2025-01-15").Replace("AAPL", "CEIX");
+
+            Run("20250117", record);
+            CollectionAssert.AreEqual(new[] { "20250116,Apple Inc,ENV,Tax reform,50000,20250115" }, Read("cnr.csv"));
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "ceix.csv")));
+            StringAssert.StartsWith("CEIX R735QTJ8XC9X,CNR,", Read(Path.Combine("universe", "20250117.csv")).Single());
+            Publish();
+
+            // A subscription to the company reads its ticker of the day
+            var equity = new Symbol(SecurityIdentifier.GenerateEquity(new DateTime(1998, 1, 2), "CEIX", Market.USA), "CNR");
+            var config = new SubscriptionDataConfig(typeof(QuiverLobbyings), Symbol.CreateBase(typeof(QuiverLobbyings), equity, Market.USA),
+                Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var source = new QuiverLobbyings().GetSource(config, new DateTime(2025, 1, 16), false).Source;
+            Assert.AreEqual(1, File.ReadAllLines(source).Length);
+
+            // A refetch finds it delivered under the new ticker
+            Run("20250118", record);
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
+            CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName));
+        }
+
+        [Test]
         public void FailedProcessingDateFailsTheRun()
         {
             using var downloader = new FailingDownloader(this, new DateTime(2026, 12, 8));
 
-            Assert.IsFalse(downloader.RunWindow(new DateTime(2026, 12, 8), 0, new DateTime(2026, 12, 9)));
+            Assert.IsFalse(downloader.RunWindow(new DateTime(2026, 12, 8), 0, () => new DateTime(2026, 12, 9)));
             Assert.AreEqual(1, Read("aapl.csv").Length);
         }
 
@@ -296,7 +322,7 @@ namespace QuantConnect.DataLibrary.Tests
         {
             using var downloader = new FailingDownloader(this, DateTime.MinValue);
 
-            Assert.IsTrue(downloader.RunWindow(new DateTime(2026, 12, 8), 0, new DateTime(2026, 12, 9)));
+            Assert.IsTrue(downloader.RunWindow(new DateTime(2026, 12, 8), 0, () => new DateTime(2026, 12, 9)));
         }
 
         /// <summary>

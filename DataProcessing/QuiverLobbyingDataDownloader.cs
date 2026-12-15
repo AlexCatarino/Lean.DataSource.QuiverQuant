@@ -59,7 +59,7 @@ namespace QuantConnect.DataProcessing
         /// <param name="lookbackDays">The configured days to fetch before it</param>
         /// <param name="availableDate">The UTC day the rows become available: the day after the run</param>
         /// <returns>False when the processing date could not be fetched or a file could not be written</returns>
-        public bool RunWindow(DateTime processingDate, int lookbackDays, DateTime availableDate)
+        public bool RunWindow(DateTime processingDate, int lookbackDays, Func<DateTime> availableDate)
         {
             var fetched = true;
             foreach (var date in FetchDates(processingDate, lookbackDays))
@@ -71,7 +71,7 @@ namespace QuantConnect.DataProcessing
                     fetched &= date != processingDate;
                 }
             }
-            return Flush(availableDate) && fetched;
+            return Flush(availableDate()) && fetched;
         }
 
         /// <summary>
@@ -152,7 +152,7 @@ namespace QuantConnect.DataProcessing
         /// <returns>True on success</returns>
         public bool Flush(DateTime availableDate) =>
             // A ticker row ends a day after its first column
-            _queue.Publish(availableDate.AddDays(-1), UniverseDate(availableDate), false, QuiverDeliveryQueue.EquityResolver());
+            _queue.Publish(availableDate.AddDays(-1), UniverseDate(availableDate), false, QuiverEquityMap.Load());
 
         /// <summary>
         /// The universe file of the rows available on a day. A universe read on Saturday or Sunday is replaced by
