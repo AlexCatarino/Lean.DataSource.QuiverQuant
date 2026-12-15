@@ -17,11 +17,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using Newtonsoft.Json;
-using QuantConnect.Data.Auxiliary;
 using QuantConnect.DataSource;
-using QuantConnect.Lean.Engine.DataFeeds;
 using QuantConnect.Logging;
 using QuantConnect.Util;
 
@@ -34,13 +31,7 @@ namespace QuantConnect.DataProcessing
     {
         public const string VendorDataName = "lobbying";
 
-        private readonly string _destinationFolder;
-        private readonly string _universeFolder;
-        private readonly string _processedDataDirectory;
-        // The fetched rows of each ticker, without the column of the day they become available
-        private readonly Dictionary<string, HashSet<string>> _lobbyingByTicker = [];
-        // The rows this run adds, by ticker, as written to the ticker files
-        private readonly Dictionary<string, List<string>> _added = [];
+        private readonly QuiverDeliveryQueue _queue;
 
         /// <summary>
         /// The fewest days a run fetches back from its processing date, whatever the configuration: a run that is
@@ -57,11 +48,30 @@ namespace QuantConnect.DataProcessing
         public QuiverLobbyingDataDownloader(string destinationFolder, string processedDataDirectory, string apiKey = null)
             : base(100, TimeSpan.FromSeconds(60), apiKey)
         {
-            _destinationFolder = Path.Combine(destinationFolder, VendorName, VendorDataName);
-            _universeFolder = Path.Combine(_destinationFolder, "universe");
-            _processedDataDirectory = Path.Combine(processedDataDirectory, VendorName, VendorDataName);
+            _queue = new QuiverDeliveryQueue(Path.Combine(destinationFolder, VendorName, VendorDataName),
+                Path.Combine(processedDataDirectory, VendorName, VendorDataName));
+        }
 
-            Directory.CreateDirectory(_universeFolder);
+        /// <summary>
+        /// Fetches the window of a processing date and publishes the records
+        /// </summary>
+        /// <param name="processingDate">The date the run is for</param>
+        /// <param name="lookbackDays">The configured days to fetch before it</param>
+        /// <param name="availableDate">The UTC day the rows become available: the day after the run</param>
+        /// <returns>False when the processing date could not be fetched or a file could not be written</returns>
+        public bool RunWindow(DateTime processingDate, int lookbackDays, DateTime availableDate)
+        {
+            var fetched = true;
+            foreach (var date in FetchDates(processingDate, lookbackDays))
+            {
+                if (!Run(date))
+                {
+                    Log.Error($"QuiverLobbyingDataDownloader.RunWindow(): Failed to download/process {VendorDataName} data for date: {date:yyyy-MM-dd}");
+                    // The earlier days of the window were fetched by earlier runs too
+                    fetched &= date != processingDate;
+                }
+            }
+            return Flush(availableDate) && fetched;
         }
 
         /// <summary>
@@ -82,7 +92,7 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         /// <param name="processDate">The date to fetch</param>
         /// <returns>True if process all downloads successfully</returns>
-        public bool Run(DateTime processDate)
+        public virtual bool Run(DateTime processDate)
         {
             var stopwatch = Stopwatch.StartNew();
             Log.Trace($"QuiverLobbyingDataDownloader.Run(): Start downloading/processing QuiverQuant Lobbying data");
@@ -124,123 +134,25 @@ namespace QuantConnect.DataProcessing
         {
             foreach (var lobbying in JsonConvert.DeserializeObject<List<RawLobbying>>(quiverLobbyingData, _jsonSerializerSettings))
             {
-                var ticker = lobbying.Ticker.ToUpperInvariant();
-                if (!_lobbyingByTicker.TryGetValue(ticker, out var lines))
-                {
-                    _lobbyingByTicker[ticker] = lines = [];
-                }
-
-                var client = lobbying.Client?.Replace("\n", " ").Replace(",", " ").Trim();
-                var issue = lobbying.Issue?.Replace("\n", " ").Replace(",", " ").Trim();
-                var specificIssue = lobbying.SpecificIssue?.Replace("\n", " ").Replace(",", " ").Trim();
+                var client = Clean(lobbying.Client);
+                var issue = Clean(lobbying.Issue);
+                var specificIssue = Clean(lobbying.SpecificIssue);
                 // The row's first column is the day it becomes available, so Quiver's date is kept as the last one
-                lines.Add($"{client},{issue},{specificIssue},{lobbying.Amount?.ToStringInvariant()},{lobbying.Date:yyyyMMdd}");
+                _queue.Add(lobbying.Ticker.ToUpperInvariant(), $"{client},{issue},{specificIssue},{lobbying.Amount?.ToStringInvariant()},{lobbying.Date:yyyyMMdd}", lobbying.Date);
             }
         }
 
         /// <summary>
-        /// Appends the fetched records that no ticker file holds yet, available from the start of the given day.
+        /// Appends the fetched records that no delivered ticker file holds yet, and adds to the universe the records
+        /// of mapped tickers that no delivered universe file holds yet. Records a run cannot publish wait in the
+        /// pending file for a later run.
         /// </summary>
         /// <param name="availableDate">The UTC day the rows become available: the day after the run, since live
         /// reads a day's universe file from its start and drops rows added to a file it read</param>
         /// <returns>True on success</returns>
-        public bool Flush(DateTime availableDate)
-        {
+        public bool Flush(DateTime availableDate) =>
             // A ticker row ends a day after its first column
-            var date = availableDate.AddDays(-1);
-            // Only delivered rows count: a failed run's output is not published
-            var delivered = _lobbyingByTicker.Keys.ToDictionary(x => x, x => ReadDelivered(Path.Combine(_processedDataDirectory, $"{x.ToLowerInvariant()}.csv")));
-            var universeDate = UniverseDate(availableDate);
-            if (delivered.Values.Any(lines => lines.Any(x => x.StartsWith($"{date:yyyyMMdd},"))) ||
-                universeDate == availableDate && File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{universeDate:yyyyMMdd}.csv")))
-            {
-                // Live reads a ticker's rows of a day, and a universe file, once: a later run in the window adds these
-                Log.Trace($"QuiverLobbyingDataDownloader.Flush(): {availableDate:yyyyMMdd} is delivered, nothing to add");
-                return true;
-            }
-            try
-            {
-                foreach (var (ticker, rows) in _lobbyingByTicker)
-                {
-                    SaveContentToFile(ticker, delivered[ticker], rows, date);
-                }
-            }
-            catch (Exception e)
-            {
-                Log.Error(e);
-                return false;
-            }
-            return true;
-        }
-
-        /// <summary>
-        /// Writes the records this run added to the universe file of the day they become available, or of Monday for
-        /// a weekend day. Files live has read are never rewritten: their rows reached live algorithms on their day.
-        /// </summary>
-        /// <param name="availableDate">The UTC day the rows become available, as given to <see cref="Flush"/></param>
-        /// <returns>True if the universe file was written or there was nothing to add</returns>
-        public bool ProcessUniverse(DateTime availableDate)
-        {
-            if (!_canCreateUniverseFiles)
-            {
-                Log.Trace("QuiverLobbyingDataDownloader.ProcessUniverse(): Map files not available, skipping universe generation");
-                return false;
-            }
-            if (_added.Count == 0)
-            {
-                Log.Trace("QuiverLobbyingDataDownloader.ProcessUniverse(): No new rows");
-                return true;
-            }
-
-            try
-            {
-                var mapFileProvider = new LocalZipMapFileProvider();
-                mapFileProvider.Initialize(new DefaultDataProvider());
-
-                var name = $"{UniverseDate(availableDate):yyyyMMdd}.csv";
-                // A Friday or Saturday run adds to the Monday file an earlier run delivered; live has not read it yet
-                var lines = ReadDelivered(Path.Combine(_processedDataDirectory, "universe", name));
-                foreach (var (ticker, rows) in _added)
-                {
-                    var sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, availableDate);
-                    foreach (var row in rows)
-                    {
-                        lines.Add($"{sid},{ticker}{row[row.IndexOf(',')..]}");
-                    }
-                }
-                File.WriteAllLines(Path.Combine(_universeFolder, name), lines.OrderBy(x => x));
-            }
-            catch (Exception e)
-            {
-                Log.Error(e);
-                return false;
-            }
-            return true;
-        }
-
-        /// <summary>
-        /// Appends to a ticker's delivered file the fetched records it does not hold yet; the rows it holds keep their day.
-        /// </summary>
-        /// <param name="ticker">The ticker</param>
-        /// <param name="lines">The ticker's delivered rows</param>
-        /// <param name="contents">Fetched rows, without their first column</param>
-        /// <param name="date">The first column of the new rows</param>
-        private void SaveContentToFile(string ticker, List<string> lines, IEnumerable<string> contents, DateTime date)
-        {
-            var held = lines.Select(Identity).ToHashSet();
-
-            var added = contents
-                .Select(x => $"{date:yyyyMMdd},{x}")
-                .Where(x => !held.Contains(Identity(x)))
-                .ToList();
-            if (added.Count == 0)
-            {
-                return;
-            }
-            _added[ticker] = added;
-
-            File.WriteAllLines(Path.Combine(_destinationFolder, $"{ticker.ToLowerInvariant()}.csv"), lines.Concat(added));
-        }
+            _queue.Publish(availableDate.AddDays(-1), UniverseDate(availableDate), false, QuiverDeliveryQueue.EquityResolver());
 
         /// <summary>
         /// The universe file of the rows available on a day. A universe read on Saturday or Sunday is replaced by
@@ -253,13 +165,10 @@ namespace QuantConnect.DataProcessing
             _ => availableDate
         };
 
-        private static List<string> ReadDelivered(string path) =>
-            File.Exists(path) ? [.. File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
-
         /// <summary>
-        /// A record's row without the day it became available
+        /// A text field on one row of one column
         /// </summary>
-        private static string Identity(string line) => line[(line.IndexOf(',') + 1)..];
+        private static string Clean(string text) => text?.Replace("\r", " ").Replace("\n", " ").Replace(",", " ").Trim();
 
         private class RawLobbying : QuiverLobbying
         {

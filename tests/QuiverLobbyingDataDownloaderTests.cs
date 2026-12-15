@@ -118,6 +118,7 @@ namespace QuantConnect.DataLibrary.Tests
         public void RunWritesNothingWhenEveryRecordIsDelivered()
         {
             Deliver("aapl.csv", DeliveredRow);
+            Deliver(Path.Combine("universe", "20261203.csv"), $"{Sid},AAPL,Apple Inc,TAX,Tax reform,50000,20261202");
 
             Run("20261209", Record("TAX", "2026-12-02"));
 
@@ -239,7 +240,7 @@ namespace QuantConnect.DataLibrary.Tests
             records[new(2026, 12, 10)] = [.. records[new(2026, 12, 10)], Record("LBR", "2026-12-10")];
             RunWindow("20261212", records);
             Publish();
-            // Saturday's run, then Sunday's, which finds Monday's file delivered and leaves its record to Monday's run
+            // Saturday's run, Sunday's, which adds its record to Monday's file before live reads it, then Monday's
             RunWindow("20261213", records);
             Publish();
             RunWindow("20261214", records);
@@ -254,33 +255,96 @@ namespace QuantConnect.DataLibrary.Tests
 
             // Ticker rows keep their day; the universe selects Friday's and Saturday's at Monday's start, before the open
             var folder = Path.Combine(_root, "data", "alternative", "quiver", "lobbying");
-            CollectionAssert.AreEqual(new[] { "20261211", "20261212", "20261212", "20261214" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
-            CollectionAssert.AreEqual(new[] { "20261214.csv", "20261215.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName).OrderBy(x => x));
-            CollectionAssert.AreEqual(new[] { "20261214 00:00: LBR, TAX, TRD", "20261215 00:00: ENV" }, received);
+            CollectionAssert.AreEqual(new[] { "20261211", "20261212", "20261212", "20261213" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
+            CollectionAssert.AreEqual(new[] { "20261214.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            CollectionAssert.AreEqual(new[] { "20261214 00:00: ENV, LBR, TAX, TRD" }, received);
         }
+
+        [Test]
+        public void LineBreaksInTheTextFieldsStayOnOneRow()
+        {
+            Run("20261209", Record("T\\r\\nAX", "2026-12-07").Replace("Apple Inc", "Apple\\rInc").Replace("Tax reform", "Tax\\nreform"));
+
+            CollectionAssert.AreEqual(new[] { "20261208,Apple Inc,T  AX,Tax reform,50000,20261207" }, Read("aapl.csv"));
+        }
+
+        [Test]
+        public void RecordIsMappedOnItsDateNotOnItsPublication()
+        {
+            // OLDCO traded as REUS until 12-08; another company lists as REUS on 12-09
+            AddMapFile("oldco", "19980102,oldco", "20261130,oldco", "20261208,reus");
+            AddMapFile("reus", "20261209,reus", "20501231,reus");
+
+            Run("20261210", Record("TAX", "2026-12-07").Replace("AAPL", "REUS"), Record("TRD", "2026-12-09").Replace("AAPL", "REUS"));
+
+            var universe = Read(Path.Combine("universe", "20261210.csv"));
+            StringAssert.StartsWith("OLDCO ", universe.Single(x => x.Contains(",TAX,")));
+            StringAssert.StartsWith("REUS ", universe.Single(x => x.Contains(",TRD,")));
+        }
+
+        [Test]
+        public void FailedProcessingDateFailsTheRun()
+        {
+            using var downloader = new FailingDownloader(this, new DateTime(2026, 12, 8));
+
+            Assert.IsFalse(downloader.RunWindow(new DateTime(2026, 12, 8), 0, new DateTime(2026, 12, 9)));
+            Assert.AreEqual(1, Read("aapl.csv").Length);
+        }
+
+        [Test]
+        public void EmptyResponseForTheProcessingDateIsNoFailure()
+        {
+            using var downloader = new FailingDownloader(this, DateTime.MinValue);
+
+            Assert.IsTrue(downloader.RunWindow(new DateTime(2026, 12, 8), 0, new DateTime(2026, 12, 9)));
+        }
+
+        /// <summary>
+        /// Answers the window from memory: a record on 12-07, empty responses on the other days, a failed request on <paramref name="failing"/>
+        /// </summary>
+        private class FailingDownloader(QuiverLobbyingDataDownloaderTests tests, DateTime failing)
+            : QuiverLobbyingDataDownloader(Path.Combine(tests._root, "output"), Path.Combine(tests._root, "processed"), "token")
+        {
+            public override bool Run(DateTime processDate)
+            {
+                if (processDate == failing)
+                {
+                    return false;
+                }
+                AddFetched(processDate == new DateTime(2026, 12, 7) ? $"[{Record("TAX", "2026-12-07")}]" : "[]");
+                return true;
+            }
+        }
+
+        private void AddMapFile(string ticker, params string[] rows)
+        {
+            using var zip = ZipFile.Open(Path.Combine(_root, "data", "equity", "usa", "map_files", "map_files_20261128.zip"), ZipArchiveMode.Update);
+            using var writer = new StreamWriter(zip.CreateEntry($"{ticker}.csv").Open());
+            writer.Write(string.Concat(rows.Select(x => $"{x},Q\n")));
+        }
+
+        private QuiverLobbyingDataDownloader Downloader() => new(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
 
         /// <summary>
         /// A run through the window the processing fetches, with the configured look-back of 0
         /// </summary>
         private void RunWindow(string availableDate, Dictionary<DateTime, string[]> records)
         {
-            using var downloader = new QuiverLobbyingDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
+            using var downloader = Downloader();
             var date = DateTime.ParseExact(availableDate, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
             foreach (var fetched in QuiverLobbyingDataDownloader.FetchDates(date.AddDays(-2), 0))
             {
                 downloader.AddFetched($"[{string.Join(",", records.GetValueOrDefault(fetched) ?? [])}]");
             }
             Assert.IsTrue(downloader.Flush(date));
-            Assert.IsTrue(downloader.ProcessUniverse(date));
         }
 
         private void Run(string availableDate, params string[] records)
         {
-            using var downloader = new QuiverLobbyingDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
+            using var downloader = Downloader();
             downloader.AddFetched($"[{string.Join(",", records)}]");
             var date = DateTime.ParseExact(availableDate, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
             Assert.IsTrue(downloader.Flush(date));
-            Assert.IsTrue(downloader.ProcessUniverse(date));
         }
 
         private void Deliver(string name, params string[] lines) => File.WriteAllLines(Path.Combine(_processed, name), lines);

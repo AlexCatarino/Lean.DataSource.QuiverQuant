@@ -89,33 +89,8 @@ namespace QuantConnect.DataProcessing
                     RunDownloader(
                         QuiverLobbyingDataDownloader.VendorDataName,
                         () => new QuiverLobbyingDataDownloader(destinationDirectory, processedDataDirectory),
-                        instance =>
-                        {
-                            // A window of dates, so a run finds what a skipped or failed run left out
-                            var fetched = false;
-                            foreach (var date in QuiverLobbyingDataDownloader.FetchDates(processingDate, processingDateLookback))
-                            {
-                                if (instance.Run(date))
-                                {
-                                    fetched = true;
-                                    continue;
-                                }
-                                Log.Error($"QuantConnect.DataProcessing.Program.Main(): Failed to download/process " +
-                                    $"{VendorName} {QuiverLobbyingDataDownloader.VendorDataName} data for date: {date:yyyy-MM-dd}");
-                            }
-                            if (!fetched)
-                            {
-                                return false;
-                            }
-                            // Rows become available from the start of the next UTC day, the first universe file live has not read
-                            var availableDate = DateTime.UtcNow.Date.AddDays(1);
-                            if (!instance.Flush(availableDate))
-                            {
-                                return false;
-                            }
-                            // Rows a failed universe write leaves out would never be published: earlier files are not rewritten
-                            return instance.ProcessUniverse(availableDate);
-                        });
+                        // Rows become available from the start of the next UTC day, the first universe file live has not read
+                        instance => instance.RunWindow(processingDate, processingDateLookback, DateTime.UtcNow.Date.AddDays(1)));
                     break;
                 }
 
