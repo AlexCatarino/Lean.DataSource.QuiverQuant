@@ -95,7 +95,7 @@ namespace QuantConnect.DataProcessing
                             var fetched = false;
                             foreach (var date in QuiverLobbyingDataDownloader.FetchDates(processingDate, processingDateLookback))
                             {
-                                if (instance.Run(date, date))
+                                if (instance.Run(date))
                                 {
                                     fetched = true;
                                     continue;

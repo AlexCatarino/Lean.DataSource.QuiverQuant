@@ -312,7 +312,7 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         private static string Record(string issue, string date) =>
-            $$"""{"Ticker": "AAPL", "Date": "{{date}}", "Client": "Apple Inc", "Issue": "{{issue}}", "SpecificIssue": "Tax reform", "Amount": 50000}""";
+            $$"""{"Ticker": "AAPL", "Date": "{{date}}", "Client": "Apple Inc", "Issue": "{{issue}}", "Specific_Issue": "Tax reform", "Amount": 50000}""";
 
         /// <summary>
         /// A live reader of the universe, or of AAPL's ticker file

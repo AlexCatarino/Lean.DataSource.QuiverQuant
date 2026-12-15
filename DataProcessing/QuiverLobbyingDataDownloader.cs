@@ -78,12 +78,11 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Fetches the lobbying records of a window of dates.
+        /// Fetches the lobbying records of a date.
         /// </summary>
-        /// <param name="startDate">The first date to fetch</param>
-        /// <param name="processDate">The last date to fetch</param>
+        /// <param name="processDate">The date to fetch</param>
         /// <returns>True if process all downloads successfully</returns>
-        public bool Run(DateTime startDate, DateTime processDate)
+        public bool Run(DateTime processDate)
         {
             var stopwatch = Stopwatch.StartNew();
             Log.Trace($"QuiverLobbyingDataDownloader.Run(): Start downloading/processing QuiverQuant Lobbying data");
@@ -97,7 +96,8 @@ namespace QuantConnect.DataProcessing
                     return false;
                 }
 
-                var quiverLobbyingData = HttpRequester($"live/lobbying?date_from={startDate:yyyyMMdd}&date_to={processDate:yyyyMMdd}").SynchronouslyAwaitTaskResult();
+                // date_to is exclusive
+                var quiverLobbyingData = HttpRequester($"live/lobbying?date_from={processDate:yyyyMMdd}&date_to={processDate.AddDays(1):yyyyMMdd}").SynchronouslyAwaitTaskResult();
                 if (string.IsNullOrWhiteSpace(quiverLobbyingData))
                 {
                     // We've already logged inside HttpRequester
@@ -275,6 +275,12 @@ namespace QuantConnect.DataProcessing
             /// </summary>
             [JsonProperty(PropertyName = "Ticker")]
             public string Ticker { get; set; }
+
+            /// <summary>
+            /// The specific issue, as the API names it
+            /// </summary>
+            [JsonProperty(PropertyName = "Specific_Issue")]
+            public new string SpecificIssue { get; set; }
         }
 
     }
