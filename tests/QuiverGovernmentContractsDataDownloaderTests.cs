@@ -35,7 +35,7 @@ namespace QuantConnect.DataLibrary.Tests
     public class QuiverGovernmentContractsDataDownloaderTests
     {
         private const string Sid = "AAPL R735QTJ8XC9X";
-        private const string DeliveredRow = "20261208,Widgets,DOD,1500,20261205";
+        private const string DeliveredRow = "20261205,Widgets,DOD,1500,20261202";
 
         private string _root;
         private string _processed;
@@ -52,7 +52,7 @@ namespace QuantConnect.DataLibrary.Tests
 
             var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
             Directory.CreateDirectory(mapFiles);
-            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261201.zip"), ZipArchiveMode.Create))
+            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261128.zip"), ZipArchiveMode.Create))
             using (var writer = new StreamWriter(zip.CreateEntry("aapl.csv").Open()))
             {
                 writer.Write("19980102,aapl,Q\n20501231,aapl,Q\n");
@@ -61,7 +61,7 @@ namespace QuantConnect.DataLibrary.Tests
             _dataFolder = Config.Get("data-folder");
             Config.Set("data-folder", Path.Combine(_root, "data"));
             Config.Set("temp-output-directory", Path.Combine(_root, "output"));
-            Config.Set("map-file-provider-lookup-date", "20261201");
+            Config.Set("map-file-provider-lookup-date", "20261128");
             Globals.Reset();
         }
 
@@ -79,42 +79,42 @@ namespace QuantConnect.DataLibrary.Tests
         public void RunFilesNewContractsUnderItsDayAndKeepsTheDeliveredRows()
         {
             Deliver("aapl.csv", DeliveredRow);
-            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,Widgets,DOD,1500,20261205");
+            Deliver(Path.Combine("universe", "20261204.csv"), $"{Sid},AAPL,Widgets,DOD,1500,20261202");
 
-            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"), Contract("Gadgets", "2026-12-01"));
+            Run("20261208", "20261207", Contract("Widgets", "2026-12-02"), Contract("Gadgets", "2026-11-28"));
 
-            CollectionAssert.AreEqual(new[] { DeliveredRow, "20261212,Gadgets,DOD,1500,20261201" }, Read("aapl.csv"));
-            CollectionAssert.AreEqual(new[] { "20261211.csv" }, UniverseFiles());
-            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Gadgets,DOD,1500,20261201" }, Read(Path.Combine("universe", "20261211.csv")));
+            CollectionAssert.AreEqual(new[] { DeliveredRow, "20261209,Gadgets,DOD,1500,20261128" }, Read("aapl.csv"));
+            CollectionAssert.AreEqual(new[] { "20261208.csv" }, UniverseFiles());
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Gadgets,DOD,1500,20261128" }, Read(Path.Combine("universe", "20261208.csv")));
         }
 
         [Test]
         public void CatchUpRunOnADayWritesNothingAndTheNextDayAddsItsContracts()
         {
-            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
+            Run("20261208", "20261207", Contract("Widgets", "2026-12-02"));
             Publish();
 
             // A catch-up run for a missed date, after the day's own run: live may have read the day's rows
-            Run("20261211", "20261209", Contract("Gadgets", "2026-12-01"));
+            Run("20261208", "20261206", Contract("Gadgets", "2026-11-28"));
             CollectionAssert.IsEmpty(UniverseFiles());
 
             // The next day's run fetches that date again inside its window
-            Run("20261212", "20261209", Contract("Gadgets", "2026-12-01"));
-            CollectionAssert.AreEqual(new[] { "20261213,Gadgets,DOD,1500,20261201" }, Read("aapl.csv").Skip(1));
-            CollectionAssert.AreEqual(new[] { "20261212.csv" }, UniverseFiles());
+            Run("20261209", "20261206", Contract("Gadgets", "2026-11-28"));
+            CollectionAssert.AreEqual(new[] { "20261210,Gadgets,DOD,1500,20261128" }, Read("aapl.csv").Skip(1));
+            CollectionAssert.AreEqual(new[] { "20261209.csv" }, UniverseFiles());
         }
 
         [Test]
         public void RetryOverAFailedRunsOutputAddsItsContracts()
         {
-            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
+            Run("20261208", "20261207", Contract("Widgets", "2026-12-02"));
             // The run failed before its universe file was written
-            File.Delete(Path.Combine(_output, "universe", "20261211.csv"));
+            File.Delete(Path.Combine(_output, "universe", "20261208.csv"));
 
-            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
+            Run("20261208", "20261207", Contract("Widgets", "2026-12-02"));
 
-            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Widgets,DOD,1500,20261205" }, Read(Path.Combine("universe", "20261211.csv")));
-            CollectionAssert.AreEqual(new[] { "20261212,Widgets,DOD,1500,20261205" }, Read("aapl.csv"));
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,Widgets,DOD,1500,20261202" }, Read(Path.Combine("universe", "20261208.csv")));
+            CollectionAssert.AreEqual(new[] { "20261209,Widgets,DOD,1500,20261202" }, Read("aapl.csv"));
         }
 
         [Test]
@@ -122,7 +122,7 @@ namespace QuantConnect.DataLibrary.Tests
         {
             Deliver("aapl.csv", DeliveredRow);
 
-            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
+            Run("20261208", "20261207", Contract("Widgets", "2026-12-02"));
 
             Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
             CollectionAssert.IsEmpty(UniverseFiles());
@@ -133,54 +133,85 @@ namespace QuantConnect.DataLibrary.Tests
         {
             var config = new SubscriptionDataConfig(typeof(QuiverGovernmentContract), Symbol.Create("AAPL", SecurityType.Base, Market.USA),
                 Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
-            var contract = (QuiverGovernmentContract)new QuiverGovernmentContract().Reader(config, "20261212,Gadgets,DOD,1500,20261201", new DateTime(2026, 12, 12), false);
-            var universe = (QuiverGovernmentContractUniverse)new QuiverGovernmentContractUniverse().Reader(null, $"{Sid},AAPL,Gadgets,DOD,1500,20261201", new DateTime(2026, 12, 11), false);
+            var contract = (QuiverGovernmentContract)new QuiverGovernmentContract().Reader(config, "20261209,Gadgets,DOD,1500,20261128", new DateTime(2026, 12, 9), false);
+            var universe = (QuiverGovernmentContractUniverse)new QuiverGovernmentContractUniverse().Reader(null, $"{Sid},AAPL,Gadgets,DOD,1500,20261128", new DateTime(2026, 12, 8), false);
 
-            Assert.AreEqual(new DateTime(2026, 12, 12), contract.EndTime);
-            Assert.AreEqual(new DateTime(2026, 12, 1), contract.ActionDate);
-            Assert.AreEqual(new DateTime(2026, 12, 12), universe.EndTime);
-            Assert.AreEqual(new DateTime(2026, 12, 1), universe.ActionDate);
+            Assert.AreEqual(new DateTime(2026, 12, 9), contract.EndTime);
+            Assert.AreEqual(new DateTime(2026, 11, 28), contract.ActionDate);
+            Assert.AreEqual(new DateTime(2026, 12, 9), universe.EndTime);
+            Assert.AreEqual(new DateTime(2026, 11, 28), universe.ActionDate);
         }
 
         [TestCase(true)]
         [TestCase(false)]
         public void LiveGetsWhatABacktestGetsAndNothingBeforeItWasFetched(bool universe)
         {
-            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 6, 0, 0));
-            var live = CreateLiveEnumerator(universe, new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 8, 6, 0, 0));
+            var live = CreateLiveEnumerator(universe, new DateTime(2026, 12, 7, 12, 0, 0), timeProvider);
             var received = ReadLive(live);
 
             // The day's run, a second run later that day with another contract, then the next day's run
-            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
+            Run("20261208", "20261207", Contract("Widgets", "2026-12-02"));
             Publish();
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 7, 30, 0));
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 8, 7, 30, 0));
             received.AddRange(ReadLive(live));
-            Run("20261211", "20261210", Contract("Gadgets", "2026-12-01"));
+            Run("20261208", "20261207", Contract("Gadgets", "2026-11-28"));
             Publish();
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 15, 30, 0));
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 8, 15, 30, 0));
             received.AddRange(ReadLive(live));
-            Run("20261212", "20261210", Contract("Gadgets", "2026-12-01"));
+            Run("20261209", "20261207", Contract("Gadgets", "2026-11-28"));
             Publish();
-            foreach (var time in new[] { new DateTime(2026, 12, 12, 7, 30, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
+            foreach (var time in new[] { new DateTime(2026, 12, 9, 7, 30, 0), new DateTime(2026, 12, 10, 1, 0, 0) })
             {
                 timeProvider.SetCurrentTimeUtc(time);
                 received.AddRange(ReadLive(live));
             }
 
             // Each run's contracts reach live at the end of its day, as a backtest reading the files gets them
-            CollectionAssert.AreEqual(new[] { "20261212 00:00: Widgets", "20261213 00:00: Gadgets" }, received);
+            CollectionAssert.AreEqual(new[] { "20261209 00:00: Widgets", "20261210 00:00: Gadgets" }, received);
             if (universe)
             {
                 // A backtest reads each day's file
-                CollectionAssert.AreEqual(new[] { "20261211.csv", "20261212.csv" },
+                CollectionAssert.AreEqual(new[] { "20261208.csv", "20261209.csv" },
                     Directory.GetFiles(Path.Combine(_processed, "universe")).Select(Path.GetFileName).OrderBy(x => x));
             }
             else
             {
                 // A backtest reads the whole ticker file, as a reader started now does
-                var backtest = CreateLiveEnumerator(false, new DateTime(2026, 12, 10, 12, 0, 0), new ManualTimeProvider(new DateTime(2026, 12, 13, 1, 0, 0)));
+                var backtest = CreateLiveEnumerator(false, new DateTime(2026, 12, 7, 12, 0, 0), new ManualTimeProvider(new DateTime(2026, 12, 10, 1, 0, 0)));
                 CollectionAssert.AreEqual(received, ReadLive(backtest));
             }
+        }
+
+        [Test]
+        public void WeekendRowsGoToTheFileSelectedAtMondaysStart()
+        {
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 1, 0, 0));
+            var live = CreateLiveEnumerator(true, new DateTime(2026, 12, 11, 1, 0, 0), timeProvider);
+            var received = ReadLive(live);
+
+            // Friday's run, a second run on Friday, Saturday's, Sunday's and Monday's, each finding a new contract
+            Run("20261211", "20261210", Contract("Widgets", "2026-12-05"));
+            Publish();
+            Run("20261211", "20261210", Contract("Gadgets", "2026-12-01"));
+            Publish();
+            Run("20261212", "20261210", Contract("Gadgets", "2026-12-01"));
+            Publish();
+            Run("20261213", "20261210", Contract("Gizmos", "2026-12-02"));
+            Publish();
+            Run("20261214", "20261210", Contract("Gizmos", "2026-12-02"));
+            Publish();
+            foreach (var time in new[] { new DateTime(2026, 12, 12, 1, 0, 0), new DateTime(2026, 12, 13, 1, 0, 0), new DateTime(2026, 12, 14, 1, 0, 0), new DateTime(2026, 12, 15, 1, 0, 0) })
+            {
+                timeProvider.SetCurrentTimeUtc(time);
+                received.AddRange(ReadLive(live));
+            }
+
+            // Sunday's run finds Sunday's file delivered, which live is reading, so Monday's run adds its contract
+            CollectionAssert.AreEqual(new[] { "20261212", "20261213", "20261215" }, File.ReadAllLines(Path.Combine(_processed, "aapl.csv")).Select(x => x[..8]));
+            CollectionAssert.AreEqual(new[] { "20261213.csv", "20261214.csv" },
+                Directory.GetFiles(Path.Combine(_processed, "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            CollectionAssert.AreEqual(new[] { "20261214 00:00: Gadgets, Widgets", "20261215 00:00: Gizmos" }, received);
         }
 
         private void Run(string today, string fetchedFor, params string[] contracts)
