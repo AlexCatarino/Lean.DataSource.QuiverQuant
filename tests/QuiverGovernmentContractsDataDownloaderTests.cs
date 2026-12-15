@@ -286,6 +286,50 @@ namespace QuantConnect.DataLibrary.Tests
             Run("20261211", "20261209", contracts);
             CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
             CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName));
+            Publish();
+
+            // Past the fetch window and the reconciliation, and refetched then, the universe-only row stays OLDCO's alone
+            RunDaily("20261212", "20270120");
+            Run("20270121", "20261209", contracts);
+            Publish();
+            CollectionAssert.AreEqual(new[] { "20261211,Gadgets,DOD,1500,20261209" }, File.ReadAllLines(Path.Combine(_processed, "reus.csv")));
+            CollectionAssert.AreEqual(new[] { "OLDCO " }, DeliveredUniverse().Where(x => x.Contains("Widgets")).Select(x => x[..6]));
+        }
+
+        [Test]
+        public void RenameDuringAMapOutageReachesOnlyTheRenamedCompany()
+        {
+            // CR is renamed CXT on 04-04, and another company lists as CR that day; the 04-05 run has no maps
+            AddMapFile("cxt", "19980102,cr", "20230403,cr", "20501231,cxt");
+            AddMapFile("cr", "20230404,cr", "20501231,cr");
+            var contract = Contract("Widgets", "2023-03-31").Replace("AAPL", "CR");
+            var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
+            Directory.Move(mapFiles, mapFiles + "-away");
+            Run("20230405", "20230331", contract);
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "cr.csv")));
+            Publish();
+
+            Directory.Move(mapFiles + "-away", mapFiles);
+            Run("20230406", "20230331", contract);
+            Publish();
+            RunDaily("20230407", "20230520");
+
+            CollectionAssert.AreEqual(new[] { "20230407,Widgets,DOD,1500,20230331" }, File.ReadAllLines(Path.Combine(_processed, "cxt.csv")));
+            Assert.IsFalse(File.Exists(Path.Combine(_processed, "cr.csv")));
+            CollectionAssert.AreEqual(new[] { "CR R735QTJ8XC9X,CXT,Widgets,DOD,1500,20230331" }, DeliveredUniverse().Where(x => x.Contains("Widgets")));
+        }
+
+        [Test]
+        public void PartialPublicationRepairedAfterAMissedRunStaysOnceThroughTheReconciliation()
+        {
+            Run("20261208", "20261207", Contract("Widgets", "2026-12-07"));
+            File.Delete(Path.Combine(_output, "aapl.csv"));
+            Publish();
+
+            // 12-09 does not run; the repair dates the ticker row two days after the universe row
+            RunDaily("20261210", "20270131");
+            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(_processed, "aapl.csv")).Length);
+            Assert.AreEqual(1, DeliveredUniverse().Count(x => x.Contains("Widgets")));
         }
 
         [Test]
@@ -294,7 +338,7 @@ namespace QuantConnect.DataLibrary.Tests
             var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
             Directory.Move(mapFiles, mapFiles + "-away");
             Run("20261208", "20261207", Contract("Widgets", "2026-08-31"), Contract("Gadgets", "2026-12-02"));
-            Assert.AreEqual(2, Read("aapl.csv").Length);
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
             CollectionAssert.IsEmpty(UniverseFiles());
             Publish();
 
@@ -304,6 +348,7 @@ namespace QuantConnect.DataLibrary.Tests
             var universe = Read(Path.Combine("universe", "20261209.csv"));
             Assert.AreEqual(1, universe.Count(x => x.Contains("Widgets")));
             Assert.AreEqual(1, universe.Count(x => x.Contains("Gadgets")));
+            Assert.AreEqual(2, Read("aapl.csv").Length);
         }
 
         [Test]
@@ -436,6 +481,20 @@ namespace QuantConnect.DataLibrary.Tests
 
         private QuiverGovernmentContractDownloader Downloader(string processed = null) =>
             new(Path.Combine(_root, "output", "alternative"), processed ?? Path.Combine(_root, "data", "alternative"), "token");
+
+        /// <summary>
+        /// Daily runs, each published, whose response has only an unrelated contract
+        /// </summary>
+        private void RunDaily(string first, string last)
+        {
+            for (var date = Parse(first); date <= Parse(last); date = date.AddDays(1))
+            {
+                Run($"{date:yyyyMMdd}", $"{date.AddDays(-1):yyyyMMdd}", Contract("Doohickeys", $"{date.AddDays(-1):yyyy-MM-dd}").Replace("AAPL", "UWHR"));
+                Publish();
+            }
+        }
+
+        private string[] DeliveredUniverse() => Directory.GetFiles(Path.Combine(_processed, "universe")).SelectMany(File.ReadAllLines).ToArray();
 
         private static DateTime Parse(string date) => DateTime.ParseExact(date, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
 
