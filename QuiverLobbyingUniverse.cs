@@ -53,7 +53,7 @@ namespace QuantConnect.DataSource
         public decimal? Amount { get; set; }
 
         /// <summary>
-        /// The date Quiver gives the lobbying record
+        /// The filing date of the lobbying record. The record becomes available later, at <see cref="EndTime"/>
         /// </summary>
         public DateTime Date { get; set; }
 
