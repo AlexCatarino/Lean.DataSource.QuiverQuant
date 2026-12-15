@@ -43,7 +43,14 @@ namespace QuantConnect.DataProcessing
         // The fetched rows of each ticker, without the column of the day they become available
         private readonly Dictionary<string, HashSet<string>> _insiderTradingByTicker = [];
         // The rows this run adds, by ticker, as written to the ticker files
-        private readonly Dictionary<string, (SecurityIdentifier Sid, List<string> Rows)> _added = [];
+        private readonly List<string> _universeAdded = [];
+        private DateTime _firstFetched = DateTime.MaxValue;
+
+        /// <summary>
+        /// The fewest days a run fetches back from its processing date, whatever the configuration: a run that is
+        /// skipped or fails leaves its rows to a later run, which finds them only when its window reaches their day
+        /// </summary>
+        public const int MinimumLookbackDays = 7;
 
         private static readonly List<char> _defunctDelimiters = new()
         {
@@ -73,6 +80,19 @@ namespace QuantConnect.DataProcessing
         public QuiverInsiderTradingDataDownloader()
             : base(2, TimeSpan.FromSeconds(1))
         {
+        }
+
+        /// <summary>
+        /// The days a run fetches for a processing date
+        /// </summary>
+        /// <param name="processingDate">The last day to fetch</param>
+        /// <param name="lookbackDays">The configured days to fetch before it</param>
+        public static IEnumerable<DateTime> FetchDates(DateTime processingDate, int lookbackDays)
+        {
+            for (var date = processingDate.AddDays(-Math.Max(lookbackDays, MinimumLookbackDays)); date <= processingDate; date = date.AddDays(1))
+            {
+                yield return date;
+            }
         }
 
         /// <summary>
@@ -119,6 +139,10 @@ namespace QuantConnect.DataProcessing
         public void AddFetched(string quiverInsiderTradingData, DateTime processDate)
         {
             var insiderTradingByDate = JsonConvert.DeserializeObject<List<RawInsiderTrading>>(quiverInsiderTradingData, _jsonSerializerSettings);
+            if (processDate < _firstFetched)
+            {
+                _firstFetched = processDate;
+            }
 
             foreach (var insiderTrade in insiderTradingByDate)
             {
@@ -173,8 +197,9 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Appends the fetched rows that no delivered ticker file holds yet, dated the day they become available.
-        /// A row whose ticker cannot be mapped yet is left out, so a later run inside the lookback adds it.
+        /// Appends the fetched rows that no delivered ticker file holds yet, dated the day they become available, and
+        /// collects for the universe the rows of mapped tickers that no delivered universe file holds yet, so a row
+        /// whose ticker maps after its ticker file got it still reaches the universe while it is in the window.
         /// </summary>
         /// <param name="availableDate">The UTC day the rows become available: the day after the run</param>
         /// <returns>True on success</returns>
@@ -192,12 +217,23 @@ namespace QuantConnect.DataProcessing
             }
             // Only delivered rows count: a failed run's output is not published
             var delivered = _insiderTradingByTicker.Keys.ToDictionary(x => x, x => ReadDelivered(Path.Combine(_processedDataDirectory, $"{x.ToLowerInvariant()}.csv")));
-            if (delivered.Values.Any(lines => lines.Any(x => x.StartsWith($"{availableDate:yyyyMMdd},"))))
+            var universeDate = UniverseDate(availableDate);
+            if (delivered.Values.Any(lines => lines.Any(x => x.StartsWith($"{availableDate:yyyyMMdd},"))) ||
+                universeDate == availableDate && File.Exists(UniversePath(_processedDataDirectory, universeDate)))
             {
-                // Live reads a ticker's rows of a day once: the next day's run adds these with its own day
+                // Live reads a ticker's rows of a day, and a universe file, once: a later run in the window adds these
                 Log.Trace($"QuiverInsiderTradingDataDownloader.Flush(): {availableDate:yyyyMMdd} is delivered, nothing to add");
                 return true;
             }
+
+            // A fetched row reaches universe files dated from the first day fetched on
+            var inUniverse = Directory.Exists(Path.Combine(_processedDataDirectory, "universe"))
+                ? Directory.EnumerateFiles(Path.Combine(_processedDataDirectory, "universe"), "*.csv")
+                    .Where(x => string.CompareOrdinal(Path.GetFileNameWithoutExtension(x), $"{_firstFetched:yyyyMMdd}") >= 0)
+                    .SelectMany(ReadDelivered)
+                    .Select(Identity)
+                    .ToHashSet()
+                : [];
 
             var mapFileProvider = new LocalZipMapFileProvider();
             mapFileProvider.Initialize(new DefaultDataProvider());
@@ -207,13 +243,15 @@ namespace QuantConnect.DataProcessing
             {
                 try
                 {
+                    SaveContentToFile(ticker, delivered[ticker], rows, availableDate);
+
                     var sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, availableDate);
                     if (sid.Date == SecurityIdentifier.DefaultDate || sid.ToString().Contains(" 2T"))
                     {
-                        Log.Trace($"QuiverInsiderTradingDataDownloader.Flush(): {ticker} is not mapped on {availableDate:yyyyMMdd}, skipping");
+                        Log.Trace($"QuiverInsiderTradingDataDownloader.Flush(): {ticker} is not mapped on {availableDate:yyyyMMdd}, left out of the universe");
                         continue;
                     }
-                    SaveContentToFile(ticker, sid, delivered[ticker], rows, availableDate);
+                    _universeAdded.AddRange(rows.Where(x => !inUniverse.Contains($"{ticker},{x}")).Select(x => $"{sid},{ticker},{x}"));
                 }
                 catch (Exception e)
                 {
@@ -225,14 +263,14 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Writes the rows this run added to the universe file of the day they become available, or of Monday for a
-        /// weekend day. Files live has read are never rewritten: their rows reached live algorithms on their day.
+        /// Writes the rows collected by <see cref="Flush"/> to the universe file of the day they become available, or
+        /// of Monday for a weekend day. Files live has read are never rewritten: their rows reached live algorithms.
         /// </summary>
         /// <param name="availableDate">The UTC day the rows become available, as given to <see cref="Flush"/></param>
         /// <returns>True if the universe file was written or there was nothing to add</returns>
         public bool ProcessUniverse(DateTime availableDate)
         {
-            if (_added.Count == 0)
+            if (_universeAdded.Count == 0)
             {
                 Log.Trace("QuiverInsiderTradingDataDownloader.ProcessUniverse(): No new rows");
                 return true;
@@ -240,12 +278,12 @@ namespace QuantConnect.DataProcessing
 
             try
             {
-                var name = $"{UniverseDate(availableDate):yyyyMMdd}.csv";
-                // A weekend day's run adds to the Monday file an earlier run delivered; live has not read it yet
-                var lines = ReadDelivered(Path.Combine(_processedDataDirectory, "universe", name))
-                    .Concat(_added.SelectMany(x => x.Value.Rows.Select(row => $"{x.Value.Sid},{x.Key},{row[(row.IndexOf(',') + 1)..]}")))
+                var universeDate = UniverseDate(availableDate);
+                // A Friday or Saturday run adds to the Monday file an earlier run delivered; live has not read it yet
+                var lines = ReadDelivered(UniversePath(_processedDataDirectory, universeDate))
+                    .Concat(_universeAdded)
                     .OrderBy(x => x);
-                File.WriteAllLines(Path.Combine(_universeFolder, name), lines);
+                File.WriteAllLines(UniversePath(_destinationFolder, universeDate), lines);
             }
             catch (Exception e)
             {
@@ -259,11 +297,10 @@ namespace QuantConnect.DataProcessing
         /// Appends to a ticker's delivered file the fetched rows it does not hold yet; the rows it holds keep their day.
         /// </summary>
         /// <param name="ticker">The ticker</param>
-        /// <param name="sid">The ticker's security on the day the rows become available</param>
         /// <param name="lines">The ticker's delivered rows</param>
         /// <param name="contents">Fetched rows, without the day they become available</param>
         /// <param name="availableDate">The day the new rows become available</param>
-        private void SaveContentToFile(string ticker, SecurityIdentifier sid, List<string> lines, IEnumerable<string> contents, DateTime availableDate)
+        private void SaveContentToFile(string ticker, List<string> lines, IEnumerable<string> contents, DateTime availableDate)
         {
             var held = lines.Select(Identity).ToHashSet();
 
@@ -275,8 +312,6 @@ namespace QuantConnect.DataProcessing
             {
                 return;
             }
-            _added[ticker] = (sid, added);
-
             File.WriteAllLines(Path.Combine(_destinationFolder, $"{ticker.ToLowerInvariant()}.csv"), lines.Concat(added));
         }
 
@@ -291,11 +326,13 @@ namespace QuantConnect.DataProcessing
             _ => availableDate
         };
 
+        private static string UniversePath(string datasetFolder, DateTime date) => Path.Combine(datasetFolder, "universe", $"{date:yyyyMMdd}.csv");
+
         private static List<string> ReadDelivered(string path) =>
             File.Exists(path) ? [.. File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
 
         /// <summary>
-        /// A trade's row without the day it became available
+        /// A trade's row without the day it became available, or a universe row without its security
         /// </summary>
         private static string Identity(string line) => line[(line.IndexOf(',') + 1)..];
 

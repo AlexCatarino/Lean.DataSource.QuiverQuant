@@ -118,7 +118,7 @@ namespace QuantConnect.DataProcessing
                         () => new QuiverInsiderTradingDataDownloader(destinationDirectory, processedDataDirectory),
                         instance =>
                         {
-                            for (var date = processingStartDate; date <= processingDate; date = date.AddDays(1))
+                            foreach (var date in QuiverInsiderTradingDataDownloader.FetchDates(processingDate, processingDateLookback))
                             {
                                 if (!instance.Run(date))
                                 {
