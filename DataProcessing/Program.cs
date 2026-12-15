@@ -69,37 +69,8 @@ namespace QuantConnect.DataProcessing
 
                     RunDownloader(
                         QuiverGovernmentContractDownloader.VendorDataName,
-                        () => new QuiverGovernmentContractDownloader(),
-                        instance =>
-                        {
-                            // A window of dates, so a run finds what a skipped or failed run left out
-                            var fetched = false;
-                            foreach (var date in QuiverGovernmentContractDownloader.FetchDates(processingDate, processingDateLookback))
-                            {
-                                if (date < datasetStartDate)
-                                {
-                                    continue;
-                                }
-                                if (instance.Run(date))
-                                {
-                                    fetched = true;
-                                    continue;
-                                }
-                                Log.Error($"QuantConnect.DataProcessing.Program.Main(): Failed to download/process " +
-                                    $"{VendorName} {QuiverGovernmentContractDownloader.VendorDataName} data for date: {date:yyyy-MM-dd}");
-                            }
-                            if (!fetched)
-                            {
-                                return false;
-                            }
-                            var today = DateTime.UtcNow.Date;
-                            if (!instance.Flush(today))
-                            {
-                                return false;
-                            }
-                            // Rows a failed universe write leaves out would never be published: earlier files are not rewritten
-                            return instance.ProcessUniverse(today);
-                        });
+                        () => new QuiverGovernmentContractDownloader(destinationDirectory, processedDataDirectory),
+                        instance => instance.RunWindow(processingDate, processingDateLookback, datasetStartDate, DateTime.UtcNow.Date));
                     break;
                 }
 

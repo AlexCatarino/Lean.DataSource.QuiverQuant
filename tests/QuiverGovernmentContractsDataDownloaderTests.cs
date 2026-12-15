@@ -265,6 +265,87 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void ContractIsMappedOnItsActionDateNotOnItsPublication()
+        {
+            // OLDCO traded as REUS until 12-08; another company lists as REUS on 12-09
+            AddMapFile("oldco", "19980102,oldco", "20261130,oldco", "20261208,reus");
+            AddMapFile("reus", "20261209,reus", "20501231,reus");
+
+            Run("20261210", "20261209", Contract("Widgets", "2026-12-07").Replace("AAPL", "REUS"), Contract("Gadgets", "2026-12-09").Replace("AAPL", "REUS"));
+
+            var universe = Read(Path.Combine("universe", "20261210.csv"));
+            StringAssert.StartsWith("OLDCO ", universe.Single(x => x.Contains("Widgets")));
+            StringAssert.StartsWith("REUS ", universe.Single(x => x.Contains("Gadgets")));
+        }
+
+        [Test]
+        public void RefetchedContractWritesNothingWhenTheDeliveredFilesAreOutsideTheDataFolder()
+        {
+            var processed = Path.Combine(_root, "processed", "alternative");
+            Directory.CreateDirectory(Path.Combine(processed, "quiver", "governmentcontracts", "universe"));
+            File.WriteAllLines(Path.Combine(processed, "quiver", "governmentcontracts", "aapl.csv"), [DeliveredRow]);
+            File.WriteAllLines(Path.Combine(processed, "quiver", "governmentcontracts", "universe", "20261204.csv"), [$"{Sid},AAPL,Widgets,DOD,1500,20261202"]);
+
+            using (var downloader = Downloader(processed))
+            {
+                downloader.AddFetched($"[{Contract("Widgets", "2026-12-02")}]", Parse("20261202"));
+                Assert.IsTrue(downloader.Flush(Parse("20261209")));
+            }
+
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
+            CollectionAssert.IsEmpty(UniverseFiles());
+        }
+
+        [Test]
+        public void FailedProcessingDateFailsTheRun()
+        {
+            using var downloader = new FailingDownloader(this, Parse("20261208"));
+
+            Assert.IsFalse(downloader.RunWindow(Parse("20261208"), 0, new DateTime(2022, 4, 21), Parse("20261209")));
+            Assert.AreEqual(1, Read("aapl.csv").Length);
+        }
+
+        [Test]
+        public void EmptyResponseForTheProcessingDateIsNoFailure()
+        {
+            using var downloader = new FailingDownloader(this, DateTime.MinValue);
+
+            Assert.IsTrue(downloader.RunWindow(Parse("20261208"), 0, new DateTime(2022, 4, 21), Parse("20261209")));
+        }
+
+        /// <summary>
+        /// Answers the window from memory: a contract on 12-07, empty pages on the other days, a failed request on <paramref name="failing"/>
+        /// </summary>
+        private class FailingDownloader(QuiverGovernmentContractsDataDownloaderTests tests, DateTime failing)
+            : QuiverGovernmentContractDownloader(Path.Combine(tests._root, "output", "alternative"), Path.Combine(tests._root, "data", "alternative"), "token")
+        {
+            public override bool Run(DateTime processDate)
+            {
+                if (processDate == failing)
+                {
+                    return false;
+                }
+                AddFetched(processDate == new DateTime(2026, 12, 7) ? $"[{Contract("Widgets", "2026-12-07")}]" : "[]", processDate);
+                return true;
+            }
+        }
+
+        private void AddMapFile(string ticker, params string[] rows)
+        {
+            using var zip = ZipFile.Open(Path.Combine(_root, "data", "equity", "usa", "map_files", "map_files_20261128.zip"), ZipArchiveMode.Update);
+            using var writer = new StreamWriter(zip.CreateEntry($"{ticker}.csv").Open());
+            writer.Write(string.Concat(rows.Select(x => $"{x},Q\n")));
+        }
+
+        [Test]
+        public void LineBreaksInTheTextFieldsStayOnOneRow()
+        {
+            Run("20261208", "20261207", Contract("Wid\\r\\ngets", "2026-12-07").Replace("\"DOD\"", "\"D\\rO\\nD\""));
+
+            CollectionAssert.AreEqual(new[] { "20261209,Wid  gets,D O D,1500,20261207" }, Read("aapl.csv"));
+        }
+
+        [Test]
         public void UnmappedTickerKeepsGettingItsTickerFile()
         {
             Run("20261208", "20261207", Contract("Widgets", "2026-12-07").Replace("AAPL", "UWHR"));
@@ -281,22 +362,23 @@ namespace QuantConnect.DataLibrary.Tests
         /// </summary>
         private void RunWindow(string today, Dictionary<DateTime, string[]> contracts)
         {
-            using var downloader = new QuiverGovernmentContractDownloader();
+            using var downloader = Downloader();
             foreach (var fetched in QuiverGovernmentContractDownloader.FetchDates(Parse(today).AddDays(-1), 0))
             {
                 downloader.AddFetched($"[{string.Join(",", contracts.GetValueOrDefault(fetched) ?? [])}]", fetched);
             }
             Assert.IsTrue(downloader.Flush(Parse(today)));
-            Assert.IsTrue(downloader.ProcessUniverse(Parse(today)));
         }
 
         private void Run(string today, string fetchedFor, params string[] contracts)
         {
-            using var downloader = new QuiverGovernmentContractDownloader();
+            using var downloader = Downloader();
             downloader.AddFetched($"[{string.Join(",", contracts)}]", Parse(fetchedFor));
             Assert.IsTrue(downloader.Flush(Parse(today)));
-            Assert.IsTrue(downloader.ProcessUniverse(Parse(today)));
         }
+
+        private QuiverGovernmentContractDownloader Downloader(string processed = null) =>
+            new(Path.Combine(_root, "output", "alternative"), processed ?? Path.Combine(_root, "data", "alternative"), "token");
 
         private static DateTime Parse(string date) => DateTime.ParseExact(date, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
 
