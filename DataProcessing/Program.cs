@@ -70,7 +70,7 @@ namespace QuantConnect.DataProcessing
                     RunDownloader(
                         QuiverGovernmentContractDownloader.VendorDataName,
                         () => new QuiverGovernmentContractDownloader(destinationDirectory, processedDataDirectory),
-                        instance => instance.RunWindow(processingDate, processingDateLookback, datasetStartDate, DateTime.UtcNow.Date));
+                        instance => instance.RunWindow(processingDate, processingDateLookback, datasetStartDate, () => DateTime.UtcNow.Date));
                     break;
                 }
 

@@ -24,6 +24,7 @@ using NUnit.Framework.Legacy;
 using QuantConnect.Configuration;
 using QuantConnect.Data;
 using QuantConnect.Data.UniverseSelection;
+using QuantConnect.DataProcessing;
 using QuantConnect.DataSource;
 using QuantConnect.Lean.Engine.DataFeeds;
 using QuantConnect.Lean.Engine.DataFeeds.Enumerators.Factories;
@@ -271,11 +272,67 @@ namespace QuantConnect.DataLibrary.Tests
             AddMapFile("oldco", "19980102,oldco", "20261130,oldco", "20261208,reus");
             AddMapFile("reus", "20261209,reus", "20501231,reus");
 
-            Run("20261210", "20261209", Contract("Widgets", "2026-12-07").Replace("AAPL", "REUS"), Contract("Gadgets", "2026-12-09").Replace("AAPL", "REUS"));
+            string[] contracts = [Contract("Widgets", "2026-12-07").Replace("AAPL", "REUS"), Contract("Gadgets", "2026-12-09").Replace("AAPL", "REUS")];
+            Run("20261210", "20261209", contracts);
 
             var universe = Read(Path.Combine("universe", "20261210.csv"));
             StringAssert.StartsWith("OLDCO ", universe.Single(x => x.Contains("Widgets")));
             StringAssert.StartsWith("REUS ", universe.Single(x => x.Contains("Gadgets")));
+            // OLDCO is delisted when the row is delivered: the new REUS subscription gets only its own contract
+            CollectionAssert.AreEqual(new[] { "20261211,Gadgets,DOD,1500,20261209" }, Read("reus.csv"));
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "oldco.csv")));
+            Publish();
+
+            Run("20261211", "20261209", contracts);
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
+            CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName));
+        }
+
+        [Test]
+        public void MapOutageKeepsAnOldContractUntilTheMapsReturn()
+        {
+            var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
+            Directory.Move(mapFiles, mapFiles + "-away");
+            Run("20261208", "20261207", Contract("Widgets", "2026-08-31"), Contract("Gadgets", "2026-12-02"));
+            Assert.AreEqual(2, Read("aapl.csv").Length);
+            CollectionAssert.IsEmpty(UniverseFiles());
+            Publish();
+
+            // Neither is fetched again
+            Directory.Move(mapFiles + "-away", mapFiles);
+            Run("20261209", "20261208", Contract("Doohickeys", "2026-12-08").Replace("AAPL", "UWHR"));
+            var universe = Read(Path.Combine("universe", "20261209.csv"));
+            Assert.AreEqual(1, universe.Count(x => x.Contains("Widgets")));
+            Assert.AreEqual(1, universe.Count(x => x.Contains("Gadgets")));
+        }
+
+        [Test]
+        public void RenamedCompanysContractGoesToTheFileItsSubscriptionReadsOnDelivery()
+        {
+            // CR is renamed CXT on 04-04, and another company lists as CR that day
+            AddMapFile("cxt", "19980102,cr", "20230403,cr", "20501231,cxt");
+            AddMapFile("cr", "20230404,cr", "20501231,cr");
+            var contract = Contract("Widgets", "2023-03-31").Replace("AAPL", "CR");
+
+            Run("20230405", "20230331", contract);
+            CollectionAssert.AreEqual(new[] { "20230406,Widgets,DOD,1500,20230331" }, Read("cxt.csv"));
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "cr.csv")));
+            CollectionAssert.AreEqual(new[] { "CR R735QTJ8XC9X,CXT,Widgets,DOD,1500,20230331" }, Read(Path.Combine("universe", "20230405.csv")));
+            Publish();
+
+            // A subscription to each company reads its own ticker's file
+            foreach (var (ticker, mapped, expected) in new[] { ("CR", "CXT", 1), ("CR", "CR", 0) })
+            {
+                var equity = new Symbol(SecurityIdentifier.GenerateEquity(new DateTime(1998, 1, 2), ticker, Market.USA), mapped);
+                var config = new SubscriptionDataConfig(typeof(QuiverGovernmentContract), Symbol.CreateBase(typeof(QuiverGovernmentContract), equity, Market.USA),
+                    Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+                var source = new QuiverGovernmentContract().GetSource(config, new DateTime(2023, 4, 6), false).Source;
+                Assert.AreEqual(expected, File.Exists(source) ? File.ReadAllLines(source).Length : 0, mapped);
+            }
+
+            // A refetch finds it delivered under the new ticker
+            Run("20230406", "20230331", contract);
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
         }
 
         [Test]
@@ -301,7 +358,7 @@ namespace QuantConnect.DataLibrary.Tests
         {
             using var downloader = new FailingDownloader(this, Parse("20261208"));
 
-            Assert.IsFalse(downloader.RunWindow(Parse("20261208"), 0, new DateTime(2022, 4, 21), Parse("20261209")));
+            Assert.IsFalse(downloader.RunWindow(Parse("20261208"), 0, new DateTime(2022, 4, 21), () => Parse("20261209")));
             Assert.AreEqual(1, Read("aapl.csv").Length);
         }
 
@@ -310,7 +367,7 @@ namespace QuantConnect.DataLibrary.Tests
         {
             using var downloader = new FailingDownloader(this, DateTime.MinValue);
 
-            Assert.IsTrue(downloader.RunWindow(Parse("20261208"), 0, new DateTime(2022, 4, 21), Parse("20261209")));
+            Assert.IsTrue(downloader.RunWindow(Parse("20261208"), 0, new DateTime(2022, 4, 21), () => Parse("20261209")));
         }
 
         /// <summary>

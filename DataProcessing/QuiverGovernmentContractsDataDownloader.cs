@@ -61,9 +61,10 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     /// <param name="processingDate">The date the run is for</param>
     /// <param name="lookbackDays">The configured days to fetch before it</param>
     /// <param name="datasetStartDate">The first date Quiver has contracts for</param>
-    /// <param name="today">The UTC date of the run</param>
+    /// <param name="today">The UTC date of the run: read once the window is fetched, so a run that crosses midnight
+    /// publishes to files live has not read</param>
     /// <returns>False when the processing date could not be fetched or a file could not be written</returns>
-    public bool RunWindow(DateTime processingDate, int lookbackDays, DateTime datasetStartDate, DateTime today)
+    public bool RunWindow(DateTime processingDate, int lookbackDays, DateTime datasetStartDate, Func<DateTime> today)
     {
         var fetched = true;
         foreach (var date in FetchDates(processingDate, lookbackDays))
@@ -75,7 +76,7 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
                 fetched &= date != processingDate;
             }
         }
-        return Flush(today) && fetched;
+        return Flush(today()) && fetched;
     }
 
     /// <summary>
@@ -163,7 +164,7 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
         var universeDate = UniverseDate(today);
         // Live reads the file of its current day, so today's file, once delivered, takes no more rows
         var universeRead = universeDate == today && File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{today:yyyyMMdd}.csv"));
-        return _queue.Publish(today.AddDays(1), universeDate, universeRead, QuiverDeliveryQueue.EquityResolver());
+        return _queue.Publish(today.AddDays(1), universeDate, universeRead, QuiverEquityMap.Load());
     }
 
     /// <summary>
