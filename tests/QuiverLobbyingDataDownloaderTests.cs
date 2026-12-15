@@ -126,6 +126,46 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void SampleFilesReadWithTheReaders()
+        {
+            var folder = SampleFolder("lobbying");
+            var config = new SubscriptionDataConfig(typeof(QuiverLobbying), Symbol.Create("AAPL", SecurityType.Base, Market.USA),
+                Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var rows = 0;
+            foreach (var file in Directory.GetFiles(folder, "*.csv"))
+            {
+                foreach (var line in File.ReadAllLines(file))
+                {
+                    Assert.AreNotEqual(DateTime.MinValue, ((QuiverLobbying)new QuiverLobbying().Reader(config, line, DateTime.Today, false)).Date, line);
+                    rows++;
+                }
+            }
+            foreach (var file in Directory.GetFiles(Path.Combine(folder, "universe"), "*.csv"))
+            {
+                foreach (var line in File.ReadAllLines(file))
+                {
+                    Assert.AreNotEqual(DateTime.MinValue, ((QuiverLobbyingUniverse)new QuiverLobbyingUniverse().Reader(null, line, DateTime.Today, false)).Date, line);
+                    rows++;
+                }
+            }
+            Assert.Greater(rows, 0);
+        }
+
+        /// <summary>
+        /// The repository's sample files of a dataset
+        /// </summary>
+        private static string SampleFolder(string dataset)
+        {
+            var directory = new DirectoryInfo(TestContext.CurrentContext.TestDirectory);
+            while (directory != null && !Directory.Exists(Path.Combine(directory.FullName, "output", "alternative", "quiver", dataset)))
+            {
+                directory = directory.Parent;
+            }
+            Assert.IsNotNull(directory, "No sample folder");
+            return Path.Combine(directory.FullName, "output", "alternative", "quiver", dataset);
+        }
+
+        [Test]
         public void ReadersKeepQuiversDate()
         {
             var config = new SubscriptionDataConfig(typeof(QuiverLobbying), Symbol.Create("AAPL", SecurityType.Base, Market.USA),
