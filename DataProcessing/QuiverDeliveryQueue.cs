@@ -51,6 +51,7 @@ namespace QuantConnect.DataProcessing
 
         private readonly Func<string, string> _identity = identity ?? (x => x);
         private readonly Dictionary<(string Ticker, string Id), Entry> _added = [];
+        private readonly HashSet<(string File, string Line)> _dropped = [];
         private readonly Dictionary<string, ILookup<string, DateTime>> _tickerFiles = [];
         private readonly Dictionary<DateTime, HashSet<(string Sid, string Id)>> _universeFiles = [];
 
@@ -117,34 +118,40 @@ namespace QuantConnect.DataProcessing
         public bool Publish(DateTime tickerDate, DateTime universeDate, bool universeRead, QuiverEquityMap map)
         {
             var universeDates = ReadUniverseDates();
-            var cutoff = LedgerEnd() is { } end ? new[] { end, tickerDate }.Min().AddDays(-ReconcileDays) : DateTime.MinValue;
-            var recent = ReadTickerRows(cutoff);
-
-            // The ledger's entries that may change: the others are only read
             var ids = _added.Keys.Select(x => x.Id).ToHashSet();
             var mapped = universeDates.Count > 0;
-            var entries = new List<Entry>();
+            var last = DateTime.MinValue;
             foreach (var entry in ReadLedger())
             {
                 mapped |= entry.Sid != null || entry.Unmapped;
-                if (!entry.Complete || entry.IsOpen || entry.LastDate >= cutoff || ids.Contains(_identity(entry.Row)) || RenamedFile(entry, map) != null)
+                last = entry.LastDate > last ? entry.LastDate : last;
+                if (!entry.Complete)
                 {
-                    entries.Add(entry);
+                    ids.Add(_identity(entry.Row));
                 }
             }
+            // A store that never had map files publishes its ticker files alone. One that had them waits for them: the
+            // file of a row's own ticker can be another company's, and only they tell a delivered row under another ticker.
+            if (!map.Available && (mapped || !map.Missing))
+            {
+                Log.Trace($"QuiverDeliveryQueue.Publish(): No map files, {_added.Count} fetched rows wait for the next run");
+                return Hold(ids);
+            }
 
+            var cutoff = last == default ? DateTime.MinValue : new[] { last, tickerDate }.Min().AddDays(-ReconcileDays);
+            var recent = ReadTickerRows(cutoff);
+            // The ledger's entries that may change: the others are only read
+            var entries = ReadLedger().Where(x => !x.Complete || x.IsOpen || x.LastDate >= cutoff || ids.Contains(_identity(x.Row)) || MovedFile(x, map) != null).ToList();
             entries.ForEach(Confirm);
             Recover(entries, recent, universeDates.Where(x => x >= cutoff), map);
             Merge(entries, map);
+            Join(entries, map);
 
-            // A store that never had map files publishes its ticker files alone. One that had them waits for them: the
-            // file of a row's own ticker can be another company's.
-            var outage = !map.Available && (mapped || !map.Missing);
             // Live reads a ticker's rows of a day, and a universe file, once
             var delivered = universeRead || recent.Any(x => x.Date == tickerDate);
-            if (outage || delivered)
+            if (delivered)
             {
-                Log.Trace($"QuiverDeliveryQueue.Publish(): {(outage ? "No map files" : $"{tickerDate:yyyyMMdd} is delivered")}, {entries.Count(x => !x.Complete)} rows wait for the next run");
+                Log.Trace($"QuiverDeliveryQueue.Publish(): {tickerDate:yyyyMMdd} is delivered, {entries.Count(x => !x.Complete)} rows wait for the next run");
             }
 
             var tickerRows = new Dictionary<string, (List<(DateTime Date, string Id)> Removed, List<string> Added)>();
@@ -160,21 +167,14 @@ namespace QuantConnect.DataProcessing
                 }
                 rows.Add($"{entry.Sid},{issuer?.Ticker(date) ?? issuer?.LastTicker ?? entry.Ticker},{entry.Row}");
             }
-            foreach (var entry in outage ? [] : entries)
+            foreach (var entry in entries)
             {
                 var id = _identity(entry.Row);
                 var issuer = Company(entry, map);
-                if (RenamedFile(entry, map) is { } renamed)
+                if (entry.Movable && MovedFile(entry, map) is { } moved)
                 {
-                    // Live read the row under the old ticker that day; a backtest with these maps reads the new one's file
                     entry.Leave();
-                    (entry.File, entry.TickerOpen) = (renamed, Open.OnItsDay);
-                }
-                else if (!delivered && entry.Sid == null && entry.TickerDate is { } date && issuer?.Ticker(date) is { } read && entry.File != read)
-                {
-                    // It went to its own ticker's file before that ticker mapped, and its company's subscription reads another
-                    entry.Leave();
-                    (entry.File, entry.TickerDate) = (null, null);
+                    (entry.File, entry.TickerOpen) = (moved, Open.OnItsDay);
                 }
                 foreach (var (ticker, day) in entry.Left)
                 {
@@ -250,15 +250,20 @@ namespace QuantConnect.DataProcessing
             map.Issuer(entry.Sid) ?? map.Find(entry.Ticker, entry.MapDate, entry.Labeled);
 
         /// <summary>
-        /// The file a subscription to a delivered row's company reads on the row's day when map files published since
-        /// renamed the company by then, null when that file holds the row
+        /// The file a subscription to a delivered row's company reads on the row's day, when map files published since
+        /// name the company or renamed it by then, null when that file holds the row. It keeps its day: live read it
+        /// then, and a backtest with these maps reads the other file.
         /// </summary>
-        private static string RenamedFile(Entry entry, QuiverEquityMap map)
+        private static string MovedFile(Entry entry, QuiverEquityMap map)
         {
-            if (entry.TickerDate is not { } date || map.Issuer(entry.Sid) is not { } issuer
+            if (entry.TickerDate is not { } date || (entry.Sid == null ? Company(entry, map) : map.Issuer(entry.Sid)) is not { } issuer
                 || issuer.Ticker(date) is not { } ticker || entry.File == ticker)
             {
                 return null;
+            }
+            if (entry.Sid == null)
+            {
+                return ticker;
             }
             var named = map.Find(entry.Ticker, entry.MapDate, entry.Labeled);
             if (named?.Sid == entry.Sid)
@@ -328,9 +333,7 @@ namespace QuantConnect.DataProcessing
                 var reader = map.User(ticker, date);
                 // The other copy of a row whose move to its company's file was published in part
                 var moved = same.FirstOrDefault(x => x.TickerDate == date && Company(x, map) is { } company
-                    && (reader == null || reader.Sid == company.Sid) && company.Used(ticker) && company.Used(x.File));
-                // A row moved, as its ticker mapped, to the file of a company whose subscription did not read the first
-                moved ??= same.FirstOrDefault(x => x.Sid == null && x.TickerDate < date && reader != null && Company(x, map)?.Sid == reader.Sid);
+                    && (reader == null || reader.Sid == company.Sid) && company.Used(ticker));
                 if (moved != null)
                 {
                     if (reader == null)
@@ -340,11 +343,13 @@ namespace QuantConnect.DataProcessing
                     else
                     {
                         moved.Leave();
-                        (moved.File, moved.TickerDate) = (ticker, date);
+                        moved.File = ticker;
                     }
                     continue;
                 }
-                var entry = same.FirstOrDefault(x => x.TickerDate == null && (x.Ticker == ticker || Company(x, map)?.Ticker(date) == ticker));
+                // Its file's ticker can be one another company's row still waits under
+                var entry = same.FirstOrDefault(x => x.TickerDate == null && Company(x, map) is var company
+                    && (company?.Ticker(date) == ticker || (x.Ticker == ticker && (company == null || reader == null || company.Sid == reader.Sid))));
                 if (entry == null)
                 {
                     // Already delivered to the company, on another day
@@ -383,11 +388,22 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Adds the queued rows no entry has. A queued row gives a recovered entry Quiver's ticker, and an undecided one
-        /// its latest label.
+        /// Adds the queued rows no entry has, and the ledger's rows no output has: a run without map files could not tell
+        /// that one was delivered under another ticker. A queued row gives a recovered entry Quiver's ticker, and an
+        /// undecided one its latest label.
         /// </summary>
         private void Merge(List<Entry> entries, QuiverEquityMap map)
         {
+            foreach (var entry in entries.Where(x => x.Undelivered).ToList())
+            {
+                entries.Remove(entry);
+                var key = (entry.Ticker, _identity(entry.Row));
+                if (_added.TryGetValue(key, out var added))
+                {
+                    (entry.MapDate, entry.Labeled) = (added.MapDate, added.Labeled);
+                }
+                _added[key] = entry;
+            }
             var known = entries.Where(x => !x.Recovered).ToDictionary(x => (x.Ticker, _identity(x.Row)));
             var byId = entries.GroupBy(x => _identity(x.Row)).ToDictionary(x => x.Key, x => x.ToList());
             foreach (var (key, added) in _added)
@@ -398,13 +414,16 @@ namespace QuantConnect.DataProcessing
                     var sid = same.Count == 0 ? null : Company(added, map)?.Sid;
                     // Quiver can send a row again under another ticker of its company
                     entry = same.FirstOrDefault(x => sid != null && (x.Sid ?? Company(x, map)?.Sid) == sid)
-                        ?? same.FirstOrDefault(x => x.Recovered && (x.Ticker == key.Ticker || x.File == key.Ticker));
+                        // A file is named by its company's ticker of the day, which another company's row can have had
+                        ?? same.FirstOrDefault(x => x.Recovered && (x.Ticker == key.Ticker || x.File == key.Ticker)
+                            && (sid == null || x.TickerDate is not { } date || map.User(x.File, date) is not { } reader || reader.Sid == sid));
                     if (entry == null)
                     {
                         entries.Add(added);
                         same.Add(added);
                         continue;
                     }
+                    Drop(added);
                     if (!entry.Recovered)
                     {
                         continue;
@@ -420,12 +439,60 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// The last day a ledger entry was delivered, null without any
+        /// Joins the entries of a row that a store without map files published under two tickers of one company
         /// </summary>
-        private DateTime? LedgerEnd()
+        private void Join(List<Entry> entries, QuiverEquityMap map)
         {
-            var end = ReadLedger().Select(x => x.LastDate).DefaultIfEmpty().Max();
-            return end == default ? null : end;
+            foreach (var same in entries.GroupBy(x => _identity(x.Row)).Where(x => x.Skip(1).Any()).ToList())
+            {
+                foreach (var company in same.GroupBy(x => x.Sid ?? Company(x, map)?.Sid).Where(x => x.Key != null && x.Skip(1).Any()))
+                {
+                    var kept = company.OrderBy(x => x.UniverseDate ?? DateTime.MaxValue).ThenBy(x => x.TickerDate ?? DateTime.MaxValue).First();
+                    foreach (var other in company.Where(x => x != kept && x.UniverseDate == null).ToList())
+                    {
+                        if (other.TickerDate != null)
+                        {
+                            if (kept.TickerDate == null)
+                            {
+                                (kept.File, kept.TickerDate, kept.TickerOpen) = (other.File, other.TickerDate, other.TickerOpen);
+                            }
+                            else if ((other.File, other.TickerDate) != (kept.File, kept.TickerDate))
+                            {
+                                other.Leave();
+                            }
+                        }
+                        kept.Left.AddRange(other.Left);
+                        entries.Remove(other);
+                        Drop(other);
+                    }
+                }
+            }
+        }
+
+        private void Drop(Entry entry)
+        {
+            if (entry.Line != null)
+            {
+                _dropped.Add((entry.LedgerFile, entry.Line));
+            }
+        }
+
+        /// <summary>
+        /// Keeps the fetched rows the ledger lacks for a run with map files
+        /// </summary>
+        private bool Hold(HashSet<string> ids)
+        {
+            var known = ReadLedger().Where(x => !x.Recovered && ids.Contains(_identity(x.Row))).Select(x => (x.Ticker, _identity(x.Row))).ToHashSet();
+            try
+            {
+                WriteLedger(_added.Where(x => !known.Contains(x.Key)).Select(x => x.Value));
+            }
+            catch (Exception e)
+            {
+                Log.Error(e, "QuiverDeliveryQueue.Hold(): Failed to write the ledger");
+                return false;
+            }
+            return true;
         }
 
         private IEnumerable<Entry> ReadLedger() => Directory.Exists(processedFolder)
@@ -438,13 +505,15 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         private void WriteLedger(IEnumerable<Entry> entries)
         {
-            foreach (var file in entries.Where(x => x.ToString() != x.Line).GroupBy(x => x.LedgerFile))
+            var changes = entries.Where(x => x.ToString() != x.Line).ToLookup(x => x.LedgerFile);
+            foreach (var name in changes.Select(x => x.Key).Union(_dropped.Select(x => x.File)).ToList())
             {
+                var file = changes[name];
                 var changed = file.Where(x => x.Line != null).ToDictionary(x => x.Line, x => x.ToString());
-                var path = Path.Combine(processedFolder, file.Key);
-                var lines = ReadLines(path).Select(x => changed.GetValueOrDefault(x, x))
+                var path = Path.Combine(processedFolder, name);
+                var lines = ReadLines(path).Where(x => !_dropped.Contains((name, x))).Select(x => changed.GetValueOrDefault(x, x))
                     .Concat(file.Where(x => x.Line == null).Select(x => x.ToString()).Order(StringComparer.Ordinal));
-                File.WriteAllLines(Path.Combine(Directory.CreateDirectory(destinationFolder).FullName, file.Key), lines);
+                File.WriteAllLines(Path.Combine(Directory.CreateDirectory(destinationFolder).FullName, name), lines);
             }
         }
 
@@ -623,6 +692,14 @@ namespace QuantConnect.DataProcessing
             /// </summary>
             public bool Complete => TickerDate != null && UniverseDate != null;
 
+            public bool Undelivered => TickerDate == null && UniverseDate == null;
+
+            /// <summary>
+            /// Whether a delivered ledger has it in its file. Moved before, a publication that loses the new file and the
+            /// ledger would leave no trace of its day.
+            /// </summary>
+            public bool Movable { get; private init; }
+
             public DateTime LastDate => new[] { TickerDate ?? default, UniverseDate ?? default }.Max();
 
             /// <summary>
@@ -657,6 +734,7 @@ namespace QuantConnect.DataProcessing
                     Labeled = ParseDate(parts[2]),
                     Recovered = parts[3].Contains('R'),
                     Unmapped = parts[3].Contains('N'),
+                    Movable = !parts[3].Contains('T') && !parts[3].Contains('t'),
                     TickerOpen = parts[3].Contains('T') ? Open.Yes : parts[3].Contains('t') ? Open.OnItsDay : Open.No,
                     UniverseOpen = parts[3].Contains('U') ? Open.Yes : parts[3].Contains('u') ? Open.OnItsDay : Open.No,
                     Sid = parts[4].Length > 0 ? parts[4] : null,

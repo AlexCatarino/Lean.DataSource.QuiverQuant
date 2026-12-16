@@ -218,14 +218,18 @@ namespace QuantConnect.DataLibrary.Tests
             Publish();
 
             AddMapFileRows("lab", "19980102,lab", "20261208,lab", "20501231,trln");
+            // This run records that the first one was delivered, and the next moves the row
             Run("20261211", trades);
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "trln.csv")));
+            Publish();
+            Run("20261212", trades);
             // Live read it on 12-10 from the old file; a backtest with these maps reads it that day from the new one
             StringAssert.StartsWith("20261210,", Read("trln.csv").Single());
             CollectionAssert.IsEmpty(UniverseFiles());
             Publish();
 
             // A subscription to the company reads trln.csv from 12-09 on: it gets the trade once
-            RunDaily("20261212", "20270120");
+            RunDaily("20261213", "20270120");
             Assert.AreEqual(1, Delivered("trln.csv").Length);
             Assert.AreEqual(1, DeliveredUniverse().Count(x => x.Contains("Jane Doe")));
         }
