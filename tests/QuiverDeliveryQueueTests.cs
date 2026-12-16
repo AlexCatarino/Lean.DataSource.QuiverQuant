@@ -114,6 +114,89 @@ namespace QuantConnect.DataLibrary.Tests
             }
         }
 
+        [Test]
+        public void RenameTheRunAfterADeliveryKeepsItsDay([Range(0, 3)] int lossyRun, [Values("none", "trln", "lab", "_", "trln _", "lab _", "universe", "universe _")] string lost)
+        {
+            var day = Date("20261208");
+            for (var i = 0; i < 12; i++)
+            {
+                // The second run is the first whose maps know the rename
+                SetMaps(i == 0 ? "fldm: 20110210,fldm 20230401,lab 20501231,lab" : "trln: 20110210,fldm 20230401,lab 20261208,lab 20501231,trln");
+                var run = i;
+                (string, string)[] rows = i < 3 ? [("LAB", "buy,20261208"), ("UWHR", $"other,{i}20261208")] : [("UWHR", $"other,{i}20261208")];
+                Run($"{day.AddDays(i):yyyyMMdd}", file => run != lossyRun || !lost.Split(' ').Any(file.StartsWith), rows);
+                foreach (var file in new[] { "lab.csv", "trln.csv" })
+                {
+                    CollectionAssert.IsSubsetOf(Days(file, "buy,20261208"), new[] { lossyRun == 0 && lost.StartsWith("lab") ? "20261210" : "20261209" }, $"{i} {file}");
+                }
+            }
+
+            Assert.AreEqual(1, Subscription("TRLN", "buy,20261208").Length);
+            Assert.AreEqual(1, Universe(null, "buy,20261208").Length);
+            Assert.AreEqual(1, Ledger("buy,20261208").Length);
+        }
+
+        [TestCase("universe _")]
+        [TestCase("_")]
+        [TestCase("none")]
+        public void MapOutageWhenARowIsSentUnderItsCompanysOtherTickerAddsNothing(string lost)
+        {
+            var maps = "cnr: 20171129,ceix 20250114,ceix 20501231,cnr";
+            SetMaps(maps);
+            Run("20250121", file => !lost.Split(' ').Any(file.StartsWith), ("CEIX", "buy,20250120"));
+            File.WriteAllBytes(_maps, []);
+            Run("20250122", ("CEIX", "buy,20250120"), ("CNR", "buy,20250120"));
+            SetMaps(maps);
+            RunDaily("20250123", "20250220");
+
+            CollectionAssert.AreEqual(new[] { "20250122" }, Subscription("CNR", "buy,20250120"));
+            Assert.AreEqual(1, Universe(null, "buy,20250120").Length);
+            Assert.AreEqual(1, Ledger("buy,20250120").Length);
+        }
+
+        [Test]
+        public void RowRelabeledBeforeTheMapsLearnTheRenameIsJoinedWhenTheyDo()
+        {
+            SetMaps("achv: 19980102,achv 20501231,achv");
+            Run("20261125", ("ACHV", "buy,20261124"));
+            Run("20261127", ("QUIT", "buy,20261124"));
+            SetMaps("quit: 19980102,achv 20261110,achv 20501231,quit");
+            Run("20261130", ("QUIT", "buy,20261124"));
+            RunDaily("20261201", "20261220");
+
+            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261124"));
+            CollectionAssert.AreEqual(new[] { "20261126" }, Universe(null, "buy,20261124"));
+            Assert.AreEqual(1, Ledger("buy,20261124").Length);
+        }
+
+        [TestCase("CECO", "CECE")]
+        [TestCase("CECE", "CECO")]
+        public void RecoveredRowIsNotTakenByACompanyThatUsedItsFilesTicker(string first, string second)
+        {
+            SetMaps("prdo: 19980129,ceco 20200103,ceco 20501231,prdo", "ceco: 19980102,cece 20220105,cece 20501231,ceco");
+            Run("20261215", file => !file.StartsWith('_'), ("CECE", "buy,20191227"));
+            Run("20261216", (first, "buy,20191227"), (second, "buy,20191227"));
+            RunDaily("20261217", "20261225");
+
+            CollectionAssert.AreEqual(new[] { "20261216" }, Subscription("CECO", "buy,20191227"));
+            CollectionAssert.AreEqual(new[] { "20261217" }, Subscription("PRDO", "buy,20191227"));
+            CollectionAssert.AreEqual(new[] { "20261216" }, Universe("CECE", "buy,20191227"));
+            CollectionAssert.AreEqual(new[] { "20261217" }, Universe("CECO", "buy,20191227"));
+        }
+
+        [Test]
+        public void StoreWithoutMapFilesThatGotARowUnderTwoTickersSelectsItOnce()
+        {
+            File.Delete(_maps);
+            Run("20250121", ("CEIX", "buy,20250120"));
+            Run("20250122", ("CNR", "buy,20250120"));
+            SetMaps("cnr: 20171129,ceix 20250114,ceix 20501231,cnr");
+            RunDaily("20250123", "20250220");
+
+            CollectionAssert.AreEqual(new[] { "20250122" }, Subscription("CNR", "buy,20250120"));
+            Assert.AreEqual(1, Universe("CEIX", "buy,20250120").Length);
+        }
+
         [TestCase("20260601")]
         [TestCase("20260612")]
         public void RowOfTheDayOfALateRenameIsReadOnce(string start)
@@ -367,7 +450,7 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.AreEqual(new[] { "20230408" }, Universe("AAPL", "buy,20230404"));
             // CR's later company does not keep the row its file had
             CollectionAssert.IsEmpty(Subscription("CR", "buy,20230330"));
-            CollectionAssert.AreEqual(new[] { "20230408" }, Subscription("CXT", "buy,20230330"));
+            CollectionAssert.AreEqual(new[] { "20230406" }, Subscription("CXT", "buy,20230330"));
             CollectionAssert.AreEqual(new[] { "20230408" }, Universe("CR", "buy,20230330"));
         }
 
