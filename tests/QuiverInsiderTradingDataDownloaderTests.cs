@@ -106,7 +106,7 @@ namespace QuantConnect.DataLibrary.Tests
             trades = [.. trades, Trade("John Roe", "2026-12-08", "2026-12-08T14:00:00.000", "2026-12-08T14:05:00.000")];
             Run("20261209", trades);
             CollectionAssert.IsEmpty(UniverseFiles());
-            StringAssert.Contains(",AAPL,", Read(QuiverDeliveryQueue.PendingFileName).Single());
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
             Publish();
 
             Run("20261210", trades);
@@ -132,9 +132,10 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(1, Read(Path.Combine("universe", "20261210.csv")).Count(x => x.Contains(",John Roe,")));
             Publish();
 
-            // Delivered to both outputs, it leaves the pending file
+            // Both outputs have it
             Run("20261211", Trade("Ann Poe", "2026-12-08", "2026-12-08T21:00:00.000", "2026-12-08T21:05:00.000", "MSFT"));
-            CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName).Where(x => x.Contains(",AAPL,")));
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "universe", "20261211.csv")));
         }
 
         [Test]
@@ -178,14 +179,15 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void TickerARenamedCompanyLeftMonthsAgoStillNamesIt()
+        public void TickerARenamedCompanyLeftMonthsAgoIsUnmapped()
         {
-            // BK became BNY on 05-22, and no company has taken BK since
+            // BK became BNY on 05-22; the next company to use BK may not have a map file yet
             AddMapFileRows("bk", "19980102,bk", "20260521,bk", "20501231,bny");
             Run("20261020", Trade("Jane Doe", "2026-10-16", "2026-10-19T21:00:00.000", "2026-10-19T21:05:00.000", "BK"));
 
-            StringAssert.StartsWith("BK R735QTJ8XC9X,BNY,", Read(Path.Combine("universe", "20261020.csv")).Single());
-            StringAssert.StartsWith("20261020,", Read("bny.csv").Single());
+            CollectionAssert.IsEmpty(UniverseFiles());
+            StringAssert.StartsWith("20261020,", Read("bk.csv").Single());
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "bny.csv")));
         }
 
         [Test]
@@ -217,7 +219,8 @@ namespace QuantConnect.DataLibrary.Tests
 
             AddMapFileRows("lab", "19980102,lab", "20261208,lab", "20501231,trln");
             Run("20261211", trades);
-            StringAssert.StartsWith("20261211,", Read("trln.csv").Single());
+            // Live read it on 12-10 from the old file; a backtest with these maps reads it that day from the new one
+            StringAssert.StartsWith("20261210,", Read("trln.csv").Single());
             CollectionAssert.IsEmpty(UniverseFiles());
             Publish();
 
@@ -242,6 +245,8 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void RunWithoutMapFilesWritesNothingAndTheMapsReturnBothOutputs()
         {
+            Deliver("aapl.csv", DeliveredRow);
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{DeliveredRow[9..]}");
             var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
             Directory.Move(mapFiles, mapFiles + "-away");
             Run("20261209", Trade("Jane Doe", "2026-12-07", "2026-12-07T21:00:00.000", "2026-12-07T21:05:00.000"));
@@ -252,7 +257,7 @@ namespace QuantConnect.DataLibrary.Tests
 
             Directory.Move(mapFiles + "-away", mapFiles);
             Run("20261210", Trade("Ann Poe", "2026-12-08", "2026-12-08T21:00:00.000", "2026-12-08T21:05:00.000", "MSFT"));
-            StringAssert.StartsWith("20261210,", Read("aapl.csv").Single());
+            CollectionAssert.AreEqual(new[] { "20261207", "20261210" }, Read("aapl.csv").Select(x => x[..8]));
             StringAssert.Contains(",AAPL,", Read(Path.Combine("universe", "20261210.csv")).Single(x => x.Contains("Jane Doe")));
         }
 
@@ -317,7 +322,6 @@ namespace QuantConnect.DataLibrary.Tests
             Run("20260613", trades);
             CollectionAssert.IsEmpty(Directory.GetFiles(_output, "s*.csv"));
             CollectionAssert.IsEmpty(UniverseFiles());
-            CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName));
 
             // A refetch during a map outage writes nothing, and the maps' return adds nothing
             var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
@@ -351,12 +355,13 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void MapOutageKeepsAnOldTradeUntilTheMapsReturn()
         {
+            Deliver("aapl.csv", DeliveredRow);
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{DeliveredRow[9..]}");
             var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
             Directory.Move(mapFiles, mapFiles + "-away");
             Run("20261209", Trade("Jane Doe", "2026-08-28", "2026-08-31T21:00:00.000", "2026-08-31T21:05:00.000"),
                 Trade("John Roe", "2026-12-02", "2026-12-02T21:00:00.000", "2026-12-02T21:05:00.000"));
             Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
-            Assert.AreEqual(2, Read(QuiverDeliveryQueue.PendingFileName).Length);
             Publish();
 
             // Neither is fetched again
@@ -365,7 +370,7 @@ namespace QuantConnect.DataLibrary.Tests
             var universe = Read(Path.Combine("universe", "20261210.csv"));
             Assert.AreEqual(1, universe.Count(x => x.Contains("Jane Doe")));
             Assert.AreEqual(1, universe.Count(x => x.Contains("John Roe")));
-            Assert.AreEqual(2, Read("aapl.csv").Length);
+            Assert.AreEqual(3, Read("aapl.csv").Length);
         }
 
         [Test]
@@ -384,7 +389,6 @@ namespace QuantConnect.DataLibrary.Tests
 
             Run("20261211", Trade("Ann Poe", "2026-12-08", "2026-12-08T21:00:00.000", "2026-12-08T21:05:00.000", "MSFT"));
             CollectionAssert.IsEmpty(UniverseFiles());
-            CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName).Where(x => x.Contains(",TSSI,")));
         }
 
         [TestCase("aapl.csv")]
@@ -392,7 +396,7 @@ namespace QuantConnect.DataLibrary.Tests
         public void PartialPublicationIsCompletedOnceWithoutARefetch(string published)
         {
             Run("20261209", Trade("Jane Doe", "2026-12-01", "2026-12-01T21:00:00.000", "2026-12-01T21:05:00.000"));
-            // Only one output is published: the pending file is lost
+            // Only one output is published: the ledger is lost
             Publish(published);
 
             foreach (var day in new[] { "20261210", "20261211", "20261212" })
