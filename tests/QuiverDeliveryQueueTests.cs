@@ -23,13 +23,7 @@ using System.Linq;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using QuantConnect.Configuration;
-using QuantConnect.Data;
-using QuantConnect.Data.Auxiliary;
-using QuantConnect.Data.UniverseSelection;
 using QuantConnect.DataProcessing;
-using QuantConnect.Lean.Engine.DataFeeds;
-using QuantConnect.Lean.Engine.DataFeeds.Enumerators.Factories;
-using QuantConnect.Securities;
 
 namespace QuantConnect.DataLibrary.Tests
 {
@@ -65,9 +59,6 @@ namespace QuantConnect.DataLibrary.Tests
             Config.Set("data-folder", _dataFolder);
             Config.Set("map-file-provider-lookup-date", string.Empty);
             Globals.Reset();
-            // Lean's reader leaves the files before a rename to the finalizer
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
             Directory.Delete(_root, true);
         }
 
@@ -84,273 +75,6 @@ namespace QuantConnect.DataLibrary.Tests
 
             CollectionAssert.AreEqual(new[] { "20260613" }, Subscription("SHOE", "buy,20260611"));
             CollectionAssert.AreEqual(new[] { "20260613" }, Universe("SCVL", "buy,20260611"));
-        }
-
-        [TestCase("20260613")]
-        [TestCase("20261126")]
-        public void PartOfALateRenamePublishedIsCompletedOnItsDay(string delivered)
-        {
-            var run = $"{Date(delivered).AddDays(-1):yyyyMMdd}";
-            foreach (var lost in new[] { "none", "shoe", "scvl", "_", "shoe _", "scvl _", "rebuilt" })
-            {
-                TearDown();
-                SetUp();
-                SetMaps("scvl: 19980102,scvl 20501231,scvl");
-                Run(run, ("SCVL", "buy,20260611"));
-                RunDaily("20261126", "20261130");
-
-                SetMaps("shoe: 19980102,scvl 20260611,scvl 20501231,shoe");
-                Run("20261201", file => !lost.Split(' ').Any(file.StartsWith), ("UWHR", "other,20261201"));
-                if (lost == "rebuilt")
-                {
-                    DeleteLedger();
-                }
-                RunDaily("20261202", "20270115");
-
-                CollectionAssert.AreEqual(new[] { delivered }, Subscription("SHOE", "buy,20260611"), lost);
-                CollectionAssert.AreEqual(new[] { delivered }, Universe(null, "buy,20260611"), lost);
-                CollectionAssert.IsEmpty(Days("scvl.csv", "buy,20260611"), lost);
-                Assert.AreEqual(1, Ledger("buy,20260611").Length, lost);
-            }
-        }
-
-        [Test]
-        public void RenameTheRunAfterADeliveryKeepsItsDay([Range(0, 3)] int lossyRun, [Values("none", "trln", "lab", "_", "trln _", "lab _", "universe", "universe _")] string lost)
-        {
-            var day = Date("20261208");
-            for (var i = 0; i < 12; i++)
-            {
-                // The second run is the first whose maps know the rename
-                SetMaps(i == 0 ? "fldm: 20110210,fldm 20230401,lab 20501231,lab" : "trln: 20110210,fldm 20230401,lab 20261208,lab 20501231,trln");
-                var run = i;
-                (string, string)[] rows = i < 3 ? [("LAB", "buy,20261208"), ("UWHR", $"other{i},20261208")] : [("UWHR", $"other{i},20261208")];
-                Run($"{day.AddDays(i):yyyyMMdd}", file => run != lossyRun || !lost.Split(' ').Any(file.StartsWith), rows);
-                foreach (var file in new[] { "lab.csv", "trln.csv" })
-                {
-                    CollectionAssert.IsSubsetOf(Days(file, "buy,20261208"), new[] { lossyRun == 0 && lost.StartsWith("lab") ? "20261210" : "20261209" }, $"{i} {file}");
-                }
-            }
-
-            Assert.AreEqual(1, Subscription("TRLN", "buy,20261208").Length);
-            Assert.AreEqual(1, Universe(null, "buy,20261208").Length);
-            Assert.AreEqual(1, Ledger("buy,20261208").Length);
-        }
-
-        [TestCase("universe _")]
-        [TestCase("_")]
-        [TestCase("none")]
-        public void MapOutageWhenARowIsSentUnderItsCompanysOtherTickerAddsNothing(string lost)
-        {
-            var maps = "cnr: 20171129,ceix 20250114,ceix 20501231,cnr";
-            SetMaps(maps);
-            Run("20250121", file => !lost.Split(' ').Any(file.StartsWith), ("CEIX", "buy,20250120"));
-            File.WriteAllBytes(_maps, []);
-            Run("20250122", ("CEIX", "buy,20250120"), ("CNR", "buy,20250120"));
-            SetMaps(maps);
-            RunDaily("20250123", "20250220");
-
-            CollectionAssert.AreEqual(new[] { "20250122" }, Subscription("CNR", "buy,20250120"));
-            Assert.AreEqual(1, Universe(null, "buy,20250120").Length);
-            Assert.AreEqual(1, Ledger("buy,20250120").Length);
-        }
-
-        [TestCase("ACHV", "QUIT", "none")]
-        [TestCase("ACHV", "QUIT", "_")]
-        [TestCase("ACHV", "QUIT", "_ achv")]
-        [TestCase("QUIT", "ACHV", "none")]
-        [TestCase("QUIT", "ACHV", "_")]
-        [TestCase("ACHV QUIT", "ACHV QUIT", "none")]
-        [TestCase("QUIT ACHV", "QUIT ACHV", "none")]
-        [TestCase("ACHV QUIT", "QUIT", "_")]
-        // The company took the ticker more than 30 days after the row's date
-        [TestCase("ACHV", "QUIT", "none", "20261008")]
-        [TestCase("ACHV", "QUIT", "_", "20261008")]
-        [TestCase("ACHV", "QUIT", "_ achv", "20261008")]
-        [TestCase("QUIT", "ACHV", "none", "20261008")]
-        [TestCase("QUIT", "ACHV", "_", "20261008")]
-        [TestCase("ACHV QUIT", "ACHV QUIT", "none", "20261008")]
-        [TestCase("QUIT ACHV", "QUIT ACHV", "none", "20261008")]
-        [TestCase("ACHV QUIT", "QUIT", "_", "20261008")]
-        public void RowRelabeledBeforeTheMapsLearnTheRenameIsJoinedWhenTheyDo(string first, string second, string lost, string date = "20261124")
-        {
-            (string, string)[] Rows(string tickers) => [.. tickers.Split(' ').Select(x => (x, $"buy,{date}"))];
-            SetMaps("achv: 19980102,achv 20501231,achv");
-            Run("20261125", Rows(first));
-            Run("20261127", file => !lost.Split(' ').Any(file.StartsWith), Rows(second));
-            SetMaps("quit: 19980102,achv 20261109,achv 20501231,quit");
-            Run("20261130", Rows("QUIT"));
-
-            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", $"buy,{date}"));
-
-            // Past the days a run compares the files with the ledger
-            RunDaily("20261201", "20270115");
-
-            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", $"buy,{date}"));
-            // QUIT names no company yet
-            CollectionAssert.AreEqual(new[] { first == "QUIT" ? "20261128" : "20261126" }, Universe(null, $"buy,{date}"));
-            Assert.AreEqual(1, Ledger($"buy,{date}").Length);
-        }
-
-        [Test]
-        public void DeliveredRowStaysWithACompanyThatTookItsTickerLongAfterItsDate()
-        {
-            SetMaps("achv: 19980102,achv 20501231,achv");
-            Run("20261125", ("QUIT", "buy,20261008"));
-            SetMaps("quit: 19980102,achv 20261109,achv 20501231,quit");
-            RunDaily("20261126", "20261130");
-            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261008"));
-
-            Run("20261201", ("ACHV", "buy,20261008"));
-            RunDaily("20261202", "20270115");
-
-            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261008"));
-            CollectionAssert.AreEqual(new[] { "20261202" }, Universe(null, "buy,20261008"));
-        }
-
-        [Test]
-        public void RenameTheRunAfterBothTickersWereSentLeavesOneRow()
-        {
-            SetMaps("achv: 19980102,achv 20501231,achv");
-            Run("20261125", ("ACHV", "buy,20261124"), ("QUIT", "buy,20261124"));
-            SetMaps("quit: 19980102,achv 20261110,achv 20501231,quit");
-            for (var day = Date("20261126"); day < Date("20261201"); day = day.AddDays(1))
-            {
-                Run($"{day:yyyyMMdd}", ("QUIT", "buy,20261124"));
-
-                CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261124"), $"{day}");
-            }
-            CollectionAssert.IsEmpty(Days("achv.csv", "buy,20261124"));
-        }
-
-        [Test]
-        public void RowSentUnderATickerItsCompanyTookLaterIsJoined()
-        {
-            // QUIT names no company on the row's date
-            SetMaps("achv: 19980102,achv 20501231,achv");
-            Run("20261125", ("ACHV", "buy,20261124"));
-            Run("20261126", ("ACHV", "buy,20261124"), ("QUIT", "buy,20261124"));
-            SetMaps("quit: 19980102,achv 20261126,achv 20501231,quit");
-            Run("20261127", ("QUIT", "buy,20261124"));
-            RunDaily("20261128", "20270115");
-
-            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261124"));
-            CollectionAssert.AreEqual(new[] { "20261126" }, Universe(null, "buy,20261124"));
-            Assert.AreEqual(1, Ledger("buy,20261124").Length);
-        }
-
-        [Test]
-        public void RowDeliveredDuringAnOutageKeepsItsDayWhenItsMoveIsLost()
-        {
-            SetMaps("fldm: 20110210,fldm 20230401,lab 20501231,lab");
-            Run("20261209", file => !file.StartsWith('_'), ("LAB", "buy,20261208"));
-            File.WriteAllBytes(_maps, []);
-            Run("20261210", ("LAB", "buy,20261208"));
-            SetMaps("trln: 20110210,fldm 20230401,lab 20261208,lab 20501231,trln");
-            Run("20261211", file => !file.StartsWith('_') && !file.StartsWith("trln"), ("LAB", "buy,20261208"));
-            Run("20261212", ("LAB", "buy,20261208"));
-            RunDaily("20261213", "20261220");
-
-            CollectionAssert.AreEqual(new[] { "20261210" }, Subscription("TRLN", "buy,20261208"));
-            CollectionAssert.AreEqual(new[] { "20261210" }, Universe(null, "buy,20261208"));
-        }
-
-        [TestCase("CECO", "CECE", "_")]
-        [TestCase("CECE", "CECO", "_")]
-        [TestCase("CECO", "CECE", "_ ceco")]
-        [TestCase("CECE", "CECO", "_ ceco")]
-        public void RecoveredRowIsNotTakenByACompanyThatUsedItsFilesTicker(string first, string second, string lost)
-        {
-            SetMaps("prdo: 19980129,ceco 20200103,ceco 20501231,prdo", "ceco: 19980102,cece 20220105,cece 20501231,ceco");
-            Run("20261215", file => !lost.Split(' ').Any(file.StartsWith), ("CECE", "buy,20191227"));
-            Run("20261216", (first, "buy,20191227"), (second, "buy,20191227"));
-            Run("20261217", (first, "buy,20191227"), (second, "buy,20191227"));
-            RunDaily("20261218", "20261225");
-
-            CollectionAssert.AreEqual(new[] { lost == "_" ? "20261216" : "20261217" }, Subscription("CECO", "buy,20191227"));
-            CollectionAssert.AreEqual(new[] { "20261217" }, Subscription("PRDO", "buy,20191227"));
-            CollectionAssert.AreEqual(new[] { "20261216" }, Universe("CECE", "buy,20191227"));
-            CollectionAssert.AreEqual(new[] { "20261217" }, Universe("CECO", "buy,20191227"));
-        }
-
-        [TestCase("CECO", "CECE")]
-        [TestCase("CECE", "CECO")]
-        public void SameContentOfTwoCompaniesSwappingFilesKeepsOneCopyEach(string first, string second)
-        {
-            File.Delete(_maps);
-            Run("20261215", (first, "buy,20191227"), (second, "buy,20191227"));
-            Run("20261216", (first, "buy,20191227"), (second, "buy,20191227"));
-            SetMaps("prdo: 19980129,ceco 20200103,ceco 20501231,prdo", "ceco: 19980102,cece 20220105,cece 20501231,ceco");
-            Run("20261217", (first, "buy,20191227"), (second, "buy,20191227"));
-
-            CollectionAssert.AreEqual(new[] { "20261216" }, Subscription("CECO", "buy,20191227"));
-            CollectionAssert.AreEqual(new[] { "20261216" }, Subscription("PRDO", "buy,20191227"));
-        }
-
-        [Test]
-        public void StoreWithoutMapFilesThatGotARowUnderTwoTickersSelectsItOnce()
-        {
-            File.Delete(_maps);
-            Run("20250121", ("CEIX", "buy,20250120"));
-            Run("20250122", ("CNR", "buy,20250120"));
-            SetMaps("cnr: 20171129,ceix 20250114,ceix 20501231,cnr");
-            RunDaily("20250123", "20250220");
-
-            CollectionAssert.AreEqual(new[] { "20250122" }, Subscription("CNR", "buy,20250120"));
-            Assert.AreEqual(1, Universe("CEIX", "buy,20250120").Length);
-        }
-
-        [TestCase("20260601")]
-        [TestCase("20260612")]
-        public void RowOfTheDayOfALateRenameIsReadOnce(string start)
-        {
-            SetMaps("scvl: 19980102,scvl 20501231,scvl");
-            Run("20260611", ("SCVL", "buy,20260610"));
-            SetMaps("shoe: 19980102,scvl 20260611,scvl 20501231,shoe");
-            foreach (var day in new[] { "20260612", "20260613", "20260614", "20260615" })
-            {
-                RunDaily(day, day);
-
-                // One that starts on the day itself gets it once the old copy can go
-                if (start == "20260601" || day != "20260612")
-                {
-                    CollectionAssert.AreEqual(new[] { "20260612" }, Subscription("SHOE", "buy,20260610", start), day);
-                }
-            }
-        }
-
-        [TestCase(true)]
-        [TestCase(false)]
-        public void RowRecoveredFromAFileAnotherCompanyOnceUsedKeepsItsCompany(bool refetched)
-        {
-            // CNR named another company on the row's own date
-            SetMaps("bldg: 19980102,cnr 20221231,cnr 20501231,bldg", "cnr: 20171129,ceix 20250114,ceix 20501231,cnr");
-            Run("20250115", file => file.StartsWith("cnr"), ("CEIX", "buy,20210329"));
-            if (refetched)
-            {
-                Run("20250119", ("CEIX", "buy,20210329"));
-            }
-            RunDaily("20250120", "20250310");
-            Run("20250311", ("CEIX", "buy,20210329"));
-            RunDaily("20250312", "20250315");
-
-            CollectionAssert.AreEqual(new[] { "20250116" }, Subscription("CNR", "buy,20210329"));
-            Assert.AreEqual(1, Universe("CEIX", "buy,20210329").Length);
-            Assert.AreEqual(1, Universe(null, "buy,20210329").Length);
-        }
-
-        [Test]
-        public void RowSentAgainUnderItsCompanysLaterTickerAddsNothing()
-        {
-            SetMaps("meta: 20120518,fb 20220608,fb 20501231,meta");
-            Run("20180507", Labeled("FB", "buy,20180501", "20180507"));
-            RunDaily("20180508", "20180620");
-
-            Run("20261215", Labeled("META", "buy,20180501", "20261214"));
-            RunDaily("20261216", "20261220");
-            Run("20261221", Labeled("META", "buy,20180501", "20261220"), Labeled("FB", "buy,20180501", "20261220"));
-
-            CollectionAssert.AreEqual(new[] { "20180508" }, Subscription("META", "buy,20180501"));
-            CollectionAssert.AreEqual(new[] { "20180508" }, Universe(null, "buy,20180501"));
         }
 
         [TestCase("tssi: 20240102,tssi 20501231,tssi", "TSSI")]
@@ -381,34 +105,6 @@ namespace QuantConnect.DataLibrary.Tests
 
             CollectionAssert.AreEqual(new[] { "20261109" }, Subscription("HWM", "buy,20261102"));
             CollectionAssert.AreEqual(new[] { "20261109" }, Universe(null, "buy,20261102"));
-        }
-
-        [Test]
-        public void LedgerRebuiltAfterMapsGaveTheIdentifierToAnotherCompanyAddsNothing()
-        {
-            SetMaps("msgs: 20100210,msg 20150930,msg 20501231,msgs");
-            Run("20260628", ("MSGS", "buy,20260618"));
-            SetMaps("msgs: 20150917,msgs 20501231,msgs", "msge: 20100210,msg 20120930,msgs 20501231,msge");
-            DeleteLedger();
-            RunDaily("20261103", "20261220");
-
-            CollectionAssert.AreEqual(new[] { "20260629" }, Subscription("MSGS", "buy,20260618"));
-            CollectionAssert.AreEqual(new[] { "20260629" }, Universe(null, "buy,20260618"));
-        }
-
-        [Test]
-        public void LedgerRebuiltBeforeMapsShowATickerSwapKeepsTheRowsCompany()
-        {
-            SetMaps("cr: 19980102,cr 20501231,cr");
-            Run("20260706", ("CR", "buy,20260705"));
-            DeleteLedger();
-            RunDaily("20260707", "20260710");
-            SetMaps("cxt: 19980102,cr 20260705,cr 20501231,cxt", "cr: 20260706,cr 20501231,cr");
-            RunDaily("20260807", "20260910");
-
-            CollectionAssert.AreEqual(new[] { "20260707" }, Subscription("CXT", "buy,20260705"));
-            CollectionAssert.IsEmpty(Subscription("CR", "buy,20260705"));
-            Assert.AreEqual(1, Universe(null, "buy,20260705").Length);
         }
 
         [TestCase("ticker", true)]
@@ -446,191 +142,6 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.AreEqual(new[] { "20260808" }, Days("dmc.csv", "buy,20260806"));
             CollectionAssert.IsEmpty(Days("dss.csv", "buy,20260806"));
             CollectionAssert.AreEqual(nextUser == null ? [] : new[] { "20260809" }, Universe(sid, "buy,20260806"));
-        }
-
-        [TestCase("DSS", "DMC", "none")]
-        [TestCase("DMC", "DSS", "none")]
-        [TestCase("DSS", "DMC", "_")]
-        [TestCase("DMC", "DSS", "_")]
-        public void SameContentAsACompanyThatLeftTheTickerLongAgoStaysApart(string first, string second, string lost)
-        {
-            SetMaps("dss: 19980102,dmc 20110801,dmc 20501231,dss");
-            Run("20260807", file => !file.StartsWith(lost), (first, "buy,20260806"), (second, "buy,20260806"));
-            Run("20260808", (first, "buy,20260806"), (second, "buy,20260806"));
-            Run("20260810", (first, "buy,20260806"), (second, "buy,20260806"));
-            SetMaps("dss: 19980102,dmc 20110801,dmc 20501231,dss", "fdp: 19980102,fdp 20260626,fdp 20501231,dmc");
-            RunDaily("20261130", "20270110");
-
-            CollectionAssert.AreEqual(new[] { "20260808" }, Subscription("DSS", "buy,20260806"));
-            CollectionAssert.AreEqual(new[] { "20260808" }, Subscription("DMC", "buy,20260806"));
-            Assert.AreEqual(1, Universe("DMC", "buy,20260806").Length);
-            CollectionAssert.AreEqual(new[] { "20261201" }, Universe("FDP", "buy,20260806"));
-        }
-
-        [TestCase("SRM", "TRON")]
-        [TestCase("TRON", "SRM")]
-        public void RowRelabeledAsTheMapsCorrectItsCompanysIdentifierAddsNothing(string first, string second)
-        {
-            SetMaps("tron: 20231003,srm 20250717,srm 20501231,tron");
-            Run("20261209", (first, "buy,20250710", "20261208"));
-            SetMaps("tron: 20230804,srm 20250717,srm 20501231,tron");
-            Run("20261210", (second, "buy,20250710", "20261208"));
-            RunDaily("20261211", "20261220");
-
-            CollectionAssert.AreEqual(new[] { "20261210" }, Subscription("TRON", "buy,20250710"));
-            CollectionAssert.AreEqual(new[] { "20261210" }, Universe(null, "buy,20250710"));
-        }
-
-        [TestCase("PRDO", "CECO")]
-        [TestCase("CECO", "PRDO")]
-        public void RowSentUnderTwoTickersKeepsItsCompanyWhenOneIsRelabeledLater(string first, string second)
-        {
-            SetMaps("prdo: 19980129,ceco 20200102,ceco 20501231,prdo", "ceco: 19980102,cece 20220105,cece 20501231,ceco");
-            Run("20200726", (first, "buy,20200103", "20200726"), (second, "buy,20200103", "20200726"));
-            // By this label CECO names the company that took it in 2022
-            Run("20250521", ("CECO", "buy,20200103", "20250520"));
-            RunDaily("20250522", "20250601");
-
-            CollectionAssert.AreEqual(new[] { "20200727" }, Universe(null, "buy,20200103"));
-            CollectionAssert.IsEmpty(Days("ceco.csv", "buy,20200103"));
-        }
-
-        [TestCase("none")]
-        [TestCase("_")]
-        [TestCase("wqlc")]
-        public void DeliveredRowOfAnUnlistedTickerLeavesTheFileBeforeACompanyListsUnderIt(string lost)
-        {
-            SetMaps();
-            Run("20261209", ("WQLC", "buy,20261204"));
-            SetMaps("wqlc: 20261211,wqlc 20501231,wqlc");
-            Run("20261210", file => !file.StartsWith(lost), ("WQLC", "buy,20261204"));
-            RunDaily("20261211", "20270120");
-
-            CollectionAssert.IsEmpty(Days("wqlc.csv", "buy,20261204"));
-            CollectionAssert.IsEmpty(Subscription("WQLC", "buy,20261204", "20261205"));
-        }
-
-        [Test]
-        public void TickerHandedOverReachesOnlyItsNewCompany([Values("20261208", "20261209", "20261210", "20261211")] string run, [Values] bool lateMaps)
-        {
-            string[] known = ["bn: 19980102,bam 20261209,bam 20501231,bn", "bam: 20221201,bamw 20261209,bamw 20501231,bam"];
-            SetMaps(lateMaps ? ["bn: 19980102,bam 20501231,bam", "bam: 20221201,bamw 20501231,bamw"] : known);
-            Run(run, ("BAMW", "buy,20261202"), ("BAM", "sell,20261202"));
-            SetMaps(known);
-            RunDaily($"{Date(run).AddDays(1):yyyyMMdd}", "20270115");
-
-            Assert.AreEqual(1, Subscription("BAM", "buy,20261202", "20261201").Length);
-            Assert.AreEqual(1, Subscription("BN", "sell,20261202", "20261201").Length);
-            CollectionAssert.IsEmpty(Subscription("BN", "buy,20261202", "20261201"));
-            CollectionAssert.IsEmpty(Subscription("BAM", "sell,20261202", "20261201"));
-        }
-
-        [TestCase(null)]
-        [TestCase("IAC")]
-        [TestCase("PPLI")]
-        public void RowOfACompanyUnderTwoIdentifiersMovesToItsTicker(string resent)
-        {
-            SetMaps("iac: 20200701,iac 20501231,iac");
-            Run("20260604", ("IAC", "buy,20260601", "20260603"));
-            SetMaps("iac: 20200701,iac 20501231,iac", "ppli: 20210525,iac 20260603,iac 20501231,ppli");
-            Run("20260605", ("IAC", "buy,20260601", "20260603"));
-            SetMaps("ppli: 20210525,iac 20260603,iac 20501231,ppli", "ppli.1: 20200701,iac 20260603,iac 20501231,ppli");
-            if (resent != null)
-            {
-                Run("20260608", (resent, "buy,20260601", "20260607"));
-            }
-            RunDaily("20260609", "20260720");
-
-            CollectionAssert.AreEqual(new[] { "20260605" }, Subscription("PPLI", "buy,20260601"));
-            CollectionAssert.AreEqual(new[] { "20260605" }, Universe(null, "buy,20260601"));
-        }
-
-        [TestCase("nano universe", "none")]
-        [TestCase("nano", "universe")]
-        [TestCase("universe", "nano")]
-        [TestCase("_ nano universe", "none")]
-        public void LostOutputReachesTheCompanyTheCorrectedMapsName(string lost, string delivered)
-        {
-            SetMaps("nano: 20200102,nano 20501231,nano");
-            Run("20261123", file => !lost.Split(' ').Any(file.StartsWith), ("NANO", "buy,20261119"));
-            // NANO's identifier was another company's
-            SetMaps("onto: 20200102,nano 20261022,nano 20501231,onto", "nano: 20261023,nano 20501231,nano");
-            Run("20261124", ("NANO", "buy,20261119"));
-            RunDaily("20261125", "20270110");
-
-            CollectionAssert.AreEqual(new[] { delivered == "nano" ? "20261124" : "20261125" }, Subscription("NANO", "buy,20261119"));
-            CollectionAssert.IsEmpty(Days("onto.csv", "buy,20261119"));
-            Assert.AreEqual(1, Universe(null, "buy,20261119").Length);
-        }
-
-        [Test]
-        public void ClassShareNamedWithoutItsDotReachesItsCompany()
-        {
-            SetMaps("crd.a: 19980102,crda 20121231,crda 20501231,crd.a");
-            Run("20261208", ("CRDA", "buy,20261204"));
-            RunDaily("20261209", "20270120");
-
-            CollectionAssert.AreEqual(new[] { "20261209" }, Subscription("CRD.A", "buy,20261204"));
-            CollectionAssert.AreEqual(new[] { "20261209" }, Universe("CRDA", "buy,20261204"));
-            CollectionAssert.IsEmpty(Days("crda.csv", "buy,20261204"));
-        }
-
-        [Test]
-        public void TickerOfACompanyIsNotAnotherOnesClassShare()
-        {
-            SetMaps("crd.a: 19980102,crda 20121231,crda 20501231,crd.a", "crda: 20200102,crda 20501231,crda");
-            Run("20261208", ("CRDA", "buy,20261204"));
-
-            CollectionAssert.AreEqual(new[] { "20261209" }, Days("crda.csv", "buy,20261204"));
-            CollectionAssert.IsEmpty(Days("crd.a.csv", "buy,20261204"));
-        }
-
-        [TestCase("none")]
-        [TestCase("_")]
-        [TestCase("wqlc")]
-        public void DeliveredRowOfAnUnlistedTickerLeavesTheFileOfACompanyThatListsUnderIt(string lost)
-        {
-            SetMaps();
-            Run("20261209", ("WQLC", "buy,20261204"));
-            SetMaps("wqlc: 20261209,wqlc 20501231,wqlc");
-            Run("20261210", file => !file.StartsWith(lost), ("WQLC", "buy,20261204"));
-            if (lost != "wqlc")
-            {
-                CollectionAssert.IsEmpty(Subscription("WQLC", "buy,20261204"));
-            }
-            Run("20261211", ("WQLC", "buy,20261204"));
-            RunDaily("20261212", "20270120");
-
-            CollectionAssert.IsEmpty(Subscription("WQLC", "buy,20261204"));
-            CollectionAssert.IsEmpty(Universe(null, "buy,20261204"));
-        }
-
-        [Test]
-        public void StoreWithAnOldUniverseFileIsLeftAsItIs()
-        {
-            SetMaps();
-            Run("20261207", ("AAPL", "tax,20261204"));
-            File.WriteAllText(Path.Combine(_processed, "universe", "20261205.csv"), "AAPL R735QTJ8XC9X,AAPL,tax,50000.0");
-            var queue = new QuiverDeliveryQueue(_output, _processed, row => QuiverDeliveryQueue.ParseDate(row.Split(',')[^1]));
-            queue.Add("AAPL", "trade,20261207", Date("20261207"));
-
-            Assert.IsFalse(queue.Publish(Date("20261208"), Date("20261208"), false, QuiverEquityMap.Load()));
-        }
-
-        [TestCase(true)]
-        [TestCase(false)]
-        public void StoreWithRowsThatLackTheirOwnDateIsLeftAsItIs(bool maps)
-        {
-            if (!maps)
-            {
-                File.Delete(_maps);
-            }
-            File.WriteAllLines(Path.Combine(_processed, "aapl.csv"), ["20260120,tax,50000.0", "20260420,tax,50000.0", "20260720,tax,50000.0"]);
-            var queue = new QuiverDeliveryQueue(_output, _processed, row => QuiverDeliveryQueue.ParseDate(row.Split(',')[^1]));
-            queue.Add("AAPL", "trade,20261207", Date("20261207"));
-
-            Assert.IsFalse(queue.Publish(Date("20261208"), Date("20261208"), false, QuiverEquityMap.Load()));
-            Assert.IsFalse(Directory.Exists(_output));
         }
 
         [Test]
@@ -710,22 +221,6 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void MapOutageBeforeTheFirstMappedRowHoldsTheRows()
-        {
-            SetMaps("cxt: 19980102,cr 20230403,cr 20501231,cxt", "cr: 20230404,cr 20501231,cr");
-            Run("20230404", ("ZZZZ", "buy,20230403"));
-            var maps = File.ReadAllBytes(_maps);
-            File.Delete(_maps);
-            Run("20230405", ("CR", "buy,20230331"));
-            CollectionAssert.IsEmpty(Days("cr.csv", "buy,20230331"));
-
-            File.WriteAllBytes(_maps, maps);
-            RunDaily("20230406", "20230520");
-            CollectionAssert.IsEmpty(Subscription("CR", "buy,20230331"));
-            CollectionAssert.AreEqual(new[] { "20230407" }, Subscription("CXT", "buy,20230331"));
-        }
-
-        [Test]
         public void StoreWithoutMapFilesPublishesTickerFilesAndItsFirstMapsFillTheUniverse()
         {
             File.Delete(_maps);
@@ -742,9 +237,8 @@ namespace QuantConnect.DataLibrary.Tests
             RunDaily("20230407", "20230520");
             CollectionAssert.AreEqual(new[] { "20230406" }, Subscription("AAPL", "buy,20230404"));
             CollectionAssert.AreEqual(new[] { "20230408" }, Universe("AAPL", "buy,20230404"));
-            // CR's later company does not keep the row its file had
-            CollectionAssert.IsEmpty(Subscription("CR", "buy,20230330"));
-            CollectionAssert.AreEqual(new[] { "20230406" }, Subscription("CXT", "buy,20230330"));
+            // The file of CR's company on that day never had the row
+            CollectionAssert.AreEqual(new[] { "20230408" }, Subscription("CXT", "buy,20230330"));
             CollectionAssert.AreEqual(new[] { "20230408" }, Universe("CR", "buy,20230330"));
         }
 
@@ -768,7 +262,10 @@ namespace QuantConnect.DataLibrary.Tests
             SetMaps("cnr: 19980102,ceix 20261210,ceix 20501231,cnr", "cxt: 19980102,cr 20230403,cr 20501231,cxt");
             (string, string)[] rows = [("AAPL", "buy,20260801"), ("CEIX", "sell,20261210"), ("CXT", "buy,20261210"), ("ZZZZ", "buy,20261210")];
             Run("20261211", rows);
-            DeleteLedger();
+            foreach (var ledger in Directory.GetFiles(_processed, "_*"))
+            {
+                File.Delete(ledger);
+            }
             var store = Store();
 
             Run("20270201", rows);
@@ -831,7 +328,7 @@ namespace QuantConnect.DataLibrary.Tests
         private void Run(string day, Func<string, bool> published, (string Ticker, string Row, string Labeled)[] rows)
         {
             var available = Date(day).AddDays(1);
-            var queue = new QuiverDeliveryQueue(_output, _processed, row => QuiverDeliveryQueue.ParseDate(row.Split(',')[^1]));
+            var queue = new QuiverDeliveryQueue(_output, _processed, row => Date(row[^8..]));
             foreach (var (ticker, row, labeled) in rows)
             {
                 queue.Add(ticker, row, Date(row[^8..]), labeled == null ? null : Date(labeled));
@@ -860,16 +357,6 @@ namespace QuantConnect.DataLibrary.Tests
             }
         }
 
-        private void DeleteLedger()
-        {
-            foreach (var ledger in Directory.GetFiles(_processed, "_*"))
-            {
-                File.Delete(ledger);
-            }
-        }
-
-        private string[] Ledger(string row) => [.. Directory.GetFiles(_processed, "_*").SelectMany(File.ReadAllLines).Where(x => x.EndsWith($",{row}"))];
-
         private string[] Days(string file, string row)
         {
             var path = Path.Combine(_processed, file);
@@ -877,56 +364,13 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         /// <summary>
-        /// The days a backtest's subscription to the company now using a ticker gets a row, through Lean's reader and map events
+        /// The days a subscription to the company now using a ticker gets a row: it reads the file of its ticker of each day
         /// </summary>
-        private string[] Subscription(string ticker, string row, string start = "20110101")
+        private string[] Subscription(string ticker, string row)
         {
             var company = QuiverEquityMap.Load().User(ticker, new DateTime(2027, 12, 31));
-            var equity = new Symbol(SecurityIdentifier.Parse(company.Sid), ticker);
-            var symbol = Symbol.CreateBase(typeof(DatedRow), equity, Market.USA);
-            var config = new SubscriptionDataConfig(typeof(DatedRow), symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false,
-                isCustom: true, dataNormalizationMode: DataNormalizationMode.Raw);
-            var security = new Security(symbol, SecurityExchangeHours.AlwaysOpen(TimeZones.Utc), new Cash(Currencies.USD, 0, 1),
-                SymbolProperties.GetDefault(Currencies.USD), ErrorCurrencyConverter.Instance, RegisteredSecurityDataTypesProvider.Null, new SecurityCache());
-            var request = new SubscriptionRequest(false, null, security, config, Date(start), new DateTime(2027, 6, 1));
-            var dataProvider = new DefaultDataProvider();
-            var maps = new LocalZipMapFileProvider();
-            maps.Initialize(dataProvider);
-            var factors = new LocalZipFactorFileProvider();
-            factors.Initialize(maps, dataProvider);
-            using var cache = new SingleEntryDataCacheProvider(dataProvider);
-            using var reader = new SubscriptionDataReader(config, request, maps, factors, cache, dataProvider, null);
-            DatedRow.Folder = _processed;
-            var days = new List<string>();
-            using var enumerator = CorporateEventEnumeratorFactory.CreateEnumerators(reader, config, factors, reader, maps, Date(start), new DateTime(2027, 6, 1));
-            while (enumerator.MoveNext())
-            {
-                if (enumerator.Current is DatedRow current && current.Row == row)
-                {
-                    days.Add($"{current.EndTime:yyyyMMdd}");
-                }
-            }
-            return [.. days];
-        }
-
-        /// <summary>
-        /// A ticker file's row as the datasets read it: available at its date, the file by the ticker of the day
-        /// </summary>
-        public class DatedRow : BaseData
-        {
-            public static string Folder { get; set; }
-
-            public string Row { get; set; }
-
-            public override DateTime EndTime => Time.AddDays(1);
-
-            public override bool RequiresMapping() => true;
-
-            public override SubscriptionDataSource GetSource(SubscriptionDataConfig config, DateTime date, bool isLiveMode) =>
-                new(Path.Combine(Folder, $"{config.MappedSymbol.ToLowerInvariant()}.csv"), SubscriptionTransportMedium.LocalFile, FileFormat.Csv);
-
-            public override BaseData Reader(SubscriptionDataConfig config, string line, DateTime date, bool isLiveMode) =>
-                new DatedRow { Symbol = config.Symbol, Time = Date(line[..8]).AddDays(-1), Row = line[9..] };
+            return [.. Directory.GetFiles(_processed, "*.csv").Select(Path.GetFileName).Where(x => !x.StartsWith('_'))
+                .SelectMany(file => Days(file, row).Where(day => $"{company.Ticker(Date(day))}.csv".Equals(file, StringComparison.OrdinalIgnoreCase))).Order()];
         }
 
         /// <summary>

@@ -284,8 +284,7 @@ namespace QuantConnect.DataLibrary.Tests
             Publish();
 
             Run("20261211", "20261209", contracts);
-            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
-            CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName));
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !Path.GetFileName(x).StartsWith('_')));
             Publish();
 
             // Past the fetch window and the reconciliation, and refetched then, the universe-only row stays OLDCO's alone
@@ -299,6 +298,8 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void RenameDuringAMapOutageReachesOnlyTheRenamedCompany()
         {
+            Run("20230404", "20230331", Contract("Gizmos", "2023-03-31"));
+            Publish();
             // CR is renamed CXT on 04-04, and another company lists as CR that day; the 04-05 run has no maps
             AddMapFile("cxt", "19980102,cr", "20230403,cr", "20501231,cxt");
             AddMapFile("cr", "20230404,cr", "20501231,cr");
@@ -335,6 +336,8 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void MapOutageKeepsAnOldContractUntilTheMapsReturn()
         {
+            Run("20261204", "20261203", Contract("Gizmos", "2026-12-03"));
+            Publish();
             var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
             Directory.Move(mapFiles, mapFiles + "-away");
             Run("20261208", "20261207", Contract("Widgets", "2026-08-31"), Contract("Gadgets", "2026-12-02"));
@@ -348,7 +351,7 @@ namespace QuantConnect.DataLibrary.Tests
             var universe = Read(Path.Combine("universe", "20261209.csv"));
             Assert.AreEqual(1, universe.Count(x => x.Contains("Widgets")));
             Assert.AreEqual(1, universe.Count(x => x.Contains("Gadgets")));
-            Assert.AreEqual(2, Read("aapl.csv").Length);
+            Assert.AreEqual(3, Read("aapl.csv").Length);
         }
 
         [Test]
@@ -377,7 +380,7 @@ namespace QuantConnect.DataLibrary.Tests
 
             // A refetch finds it delivered under the new ticker
             Run("20230406", "20230331", contract);
-            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !Path.GetFileName(x).StartsWith('_')));
         }
 
         [Test]

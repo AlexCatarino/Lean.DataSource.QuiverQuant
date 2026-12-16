@@ -52,7 +52,9 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     {
         _jsonSerializerSettings.NullValueHandling = NullValueHandling.Ignore;
         _processedDataDirectory = Path.Combine(processedDataDirectory, VendorName, VendorDataName);
-        _queue = new QuiverDeliveryQueue(Path.Combine(destinationFolder, VendorName, VendorDataName), _processedDataDirectory);
+        _queue = new QuiverDeliveryQueue(Path.Combine(destinationFolder, VendorName, VendorDataName), _processedDataDirectory,
+            // The action date
+            row => QuiverDeliveryQueue.ParseDate(row.Split(',')[^1]));
     }
 
     /// <summary>
@@ -155,7 +157,7 @@ public class QuiverGovernmentContractDownloader : QuiverDataDownloader
     /// <summary>
     /// Appends the fetched contracts that no delivered ticker file holds yet, available from the end of the run's
     /// day, and adds to the universe the contracts of mapped tickers that no delivered universe file holds yet.
-    /// Contracts a run cannot publish wait in the pending file for a later run.
+    /// Contracts a run cannot publish wait in the ledger for a later run.
     /// </summary>
     /// <param name="today">The UTC date of the run</param>
     /// <returns>True on success</returns>
