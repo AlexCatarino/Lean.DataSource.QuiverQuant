@@ -304,7 +304,7 @@ namespace QuantConnect.DataLibrary.Tests
             AddMapFile("cb", "19980102,cb", "20160114,cb");
             AddMapFile("ace", "19980102,ace", "20160114,ace", "20501231,cb");
             Run("20160116", Record("INS", "2016-01-14").Replace("AAPL", "CB"));
-            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv").Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv").Where(x => !Path.GetFileName(x).StartsWith('_')));
             StringAssert.StartsWith("CB R735QTJ8XC9X,CB,", Read(Path.Combine("universe", "20160118.csv")).Single());
             Publish();
 
@@ -335,8 +335,7 @@ namespace QuantConnect.DataLibrary.Tests
 
             // A refetch finds it delivered under the new ticker
             Run("20250118", record);
-            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
-            CollectionAssert.IsEmpty(Read(QuiverDeliveryQueue.PendingFileName));
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !Path.GetFileName(x).StartsWith('_')));
         }
 
         [Test]

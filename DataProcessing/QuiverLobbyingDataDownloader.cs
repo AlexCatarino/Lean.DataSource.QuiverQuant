@@ -49,7 +49,9 @@ namespace QuantConnect.DataProcessing
             : base(100, TimeSpan.FromSeconds(60), apiKey)
         {
             _queue = new QuiverDeliveryQueue(Path.Combine(destinationFolder, VendorName, VendorDataName),
-                Path.Combine(processedDataDirectory, VendorName, VendorDataName));
+                Path.Combine(processedDataDirectory, VendorName, VendorDataName),
+                // Quiver's date, the filing's
+                row => QuiverDeliveryQueue.ParseDate(row.Split(',')[^1]));
         }
 
         /// <summary>
@@ -145,7 +147,7 @@ namespace QuantConnect.DataProcessing
         /// <summary>
         /// Appends the fetched records that no delivered ticker file holds yet, and adds to the universe the records
         /// of mapped tickers that no delivered universe file holds yet. Records a run cannot publish wait in the
-        /// pending file for a later run.
+        /// ledger for a later run.
         /// </summary>
         /// <param name="availableDate">The UTC day the rows become available: the day after the run, since live
         /// reads a day's universe file from its start and drops rows added to a file it read</param>
