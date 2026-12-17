@@ -495,6 +495,74 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.IsEmpty(Days("ceco.csv", "buy,20200103"));
         }
 
+        [TestCase("none")]
+        [TestCase("_")]
+        [TestCase("wqlc")]
+        public void DeliveredRowOfAnUnlistedTickerLeavesTheFileBeforeACompanyListsUnderIt(string lost)
+        {
+            SetMaps();
+            Run("20261209", ("WQLC", "buy,20261204"));
+            SetMaps("wqlc: 20261211,wqlc 20501231,wqlc");
+            Run("20261210", file => !file.StartsWith(lost), ("WQLC", "buy,20261204"));
+            RunDaily("20261211", "20270120");
+
+            CollectionAssert.IsEmpty(Days("wqlc.csv", "buy,20261204"));
+            CollectionAssert.IsEmpty(Subscription("WQLC", "buy,20261204", "20261205"));
+        }
+
+        [Test]
+        public void TickerHandedOverReachesOnlyItsNewCompany([Values("20261208", "20261209", "20261210", "20261211")] string run, [Values] bool lateMaps)
+        {
+            string[] known = ["bn: 19980102,bam 20261209,bam 20501231,bn", "bam: 20221201,bamw 20261209,bamw 20501231,bam"];
+            SetMaps(lateMaps ? ["bn: 19980102,bam 20501231,bam", "bam: 20221201,bamw 20501231,bamw"] : known);
+            Run(run, ("BAMW", "buy,20261202"), ("BAM", "sell,20261202"));
+            SetMaps(known);
+            RunDaily($"{Date(run).AddDays(1):yyyyMMdd}", "20270115");
+
+            Assert.AreEqual(1, Subscription("BAM", "buy,20261202", "20261201").Length);
+            Assert.AreEqual(1, Subscription("BN", "sell,20261202", "20261201").Length);
+            CollectionAssert.IsEmpty(Subscription("BN", "buy,20261202", "20261201"));
+            CollectionAssert.IsEmpty(Subscription("BAM", "sell,20261202", "20261201"));
+        }
+
+        [TestCase(null)]
+        [TestCase("IAC")]
+        [TestCase("PPLI")]
+        public void RowOfACompanyUnderTwoIdentifiersMovesToItsTicker(string resent)
+        {
+            SetMaps("iac: 20200701,iac 20501231,iac");
+            Run("20260604", ("IAC", "buy,20260601", "20260603"));
+            SetMaps("iac: 20200701,iac 20501231,iac", "ppli: 20210525,iac 20260603,iac 20501231,ppli");
+            Run("20260605", ("IAC", "buy,20260601", "20260603"));
+            SetMaps("ppli: 20210525,iac 20260603,iac 20501231,ppli", "ppli.1: 20200701,iac 20260603,iac 20501231,ppli");
+            if (resent != null)
+            {
+                Run("20260608", (resent, "buy,20260601", "20260607"));
+            }
+            RunDaily("20260609", "20260720");
+
+            CollectionAssert.AreEqual(new[] { "20260605" }, Subscription("PPLI", "buy,20260601"));
+            CollectionAssert.AreEqual(new[] { "20260605" }, Universe(null, "buy,20260601"));
+        }
+
+        [TestCase("nano universe", "none")]
+        [TestCase("nano", "universe")]
+        [TestCase("universe", "nano")]
+        [TestCase("_ nano universe", "none")]
+        public void LostOutputReachesTheCompanyTheCorrectedMapsName(string lost, string delivered)
+        {
+            SetMaps("nano: 20200102,nano 20501231,nano");
+            Run("20261123", file => !lost.Split(' ').Any(file.StartsWith), ("NANO", "buy,20261119"));
+            // NANO's identifier was another company's
+            SetMaps("onto: 20200102,nano 20261022,nano 20501231,onto", "nano: 20261023,nano 20501231,nano");
+            Run("20261124", ("NANO", "buy,20261119"));
+            RunDaily("20261125", "20270110");
+
+            CollectionAssert.AreEqual(new[] { delivered == "nano" ? "20261124" : "20261125" }, Subscription("NANO", "buy,20261119"));
+            CollectionAssert.IsEmpty(Days("onto.csv", "buy,20261119"));
+            Assert.AreEqual(1, Universe(null, "buy,20261119").Length);
+        }
+
         [Test]
         public void ClassShareNamedWithoutItsDotReachesItsCompany()
         {
@@ -535,6 +603,18 @@ namespace QuantConnect.DataLibrary.Tests
 
             CollectionAssert.IsEmpty(Subscription("WQLC", "buy,20261204"));
             CollectionAssert.IsEmpty(Universe(null, "buy,20261204"));
+        }
+
+        [Test]
+        public void StoreWithAnOldUniverseFileIsLeftAsItIs()
+        {
+            SetMaps();
+            Run("20261207", ("AAPL", "tax,20261204"));
+            File.WriteAllText(Path.Combine(_processed, "universe", "20261205.csv"), "AAPL R735QTJ8XC9X,AAPL,tax,50000.0");
+            var queue = new QuiverDeliveryQueue(_output, _processed, row => QuiverDeliveryQueue.ParseDate(row.Split(',')[^1]));
+            queue.Add("AAPL", "trade,20261207", Date("20261207"));
+
+            Assert.IsFalse(queue.Publish(Date("20261208"), Date("20261208"), false, QuiverEquityMap.Load()));
         }
 
         [TestCase(true)]

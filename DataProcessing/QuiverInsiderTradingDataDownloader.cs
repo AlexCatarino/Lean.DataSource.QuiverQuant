@@ -45,6 +45,9 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         public const int MinimumLookbackDays = 30;
 
+        // A ticker file's, without its day
+        private const int RowColumns = 14;
+
         private static readonly List<char> _defunctDelimiters = new()
         {
             '-',
@@ -66,7 +69,9 @@ namespace QuantConnect.DataProcessing
             _queue = new QuiverDeliveryQueue(Path.Combine(destinationFolder, VendorName, VendorDataName),
                 Path.Combine(processedDataDirectory, VendorName, VendorDataName),
                 // The filing time
-                row => row.Split(',')[0] is { Length: 14 } filed ? QuiverDeliveryQueue.ParseDate(filed[..8]) : null);
+                row => row.Split(',')[0] is { Length: 14 } filed ? QuiverDeliveryQueue.ParseDate(filed[..8]) : null,
+                // Quiver can send a trade without it: the columns tell an older layout
+                isOldLayout: row => row.Split(',').Length != RowColumns);
         }
 
         public QuiverInsiderTradingDataDownloader()

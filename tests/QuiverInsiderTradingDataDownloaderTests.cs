@@ -620,6 +620,20 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(1, DeliveredUniverse().Length);
         }
 
+        [Test]
+        public void TradeWithoutAFilingTimeDoesNotStopLaterRuns()
+        {
+            Run("20261209", Trade("Jane Doe", "2026-12-04", "", "2026-12-07T21:05:00.000").Replace("\"fileDate\": \"\", ", ""));
+            Publish();
+            StringAssert.StartsWith("20261209,,20261204,", Delivered("aapl.csv").Single());
+
+            Run("20261210", Trade("John Roe", "2026-12-07", "2026-12-08T17:00:00.000", "2026-12-08T21:05:00.000"));
+            Publish();
+
+            Assert.AreEqual(2, Delivered("aapl.csv").Length);
+            Assert.AreEqual(2, DeliveredUniverse().Length);
+        }
+
         /// <summary>
         /// A run through the window <see cref="Program"/> fetches, with the configured look-back of 0
         /// </summary>
