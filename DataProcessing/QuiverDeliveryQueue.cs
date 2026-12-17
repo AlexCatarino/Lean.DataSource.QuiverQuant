@@ -158,7 +158,7 @@ namespace QuantConnect.DataProcessing
             var entries = ReadLedger().Where(x => x.LastDate >= cutoff || ids.Contains(_identity(x.Row))).ToList();
             Confirm(entries);
             Recover(entries, recent, recentUniverses, map);
-            Merge(entries, map);
+            Merge(entries, map, tickerDate);
             Join(entries, map);
 
             // Live reads a ticker's rows of a day, and a universe file, once
@@ -249,12 +249,10 @@ namespace QuantConnect.DataProcessing
             map.Issuer(entry.Sid) ?? map.Find(entry.Ticker, entry.MapDate, entry.Labeled);
 
         /// <summary>
-        /// Whether a row of no known company is in a file that maps published since give to one listed under its ticker.
-        /// A company that took the ticker days after the row's date is the row's.
+        /// Whether a row of no known company is in a file that maps published since give to one listed after the row's date
         /// </summary>
         private static bool Exposed(Entry entry, QuiverEquityMap map) =>
-            entry is { Sid: null, TickerDate: { } date } && Company(entry, map) == null && map.FileTicker(entry.File, null, date) == null
-            && map.User(entry.File, date)?.Takes(entry.Ticker, entry.MapDate) != true;
+            entry is { Sid: null, TickerDate: { } date } && Company(entry, map) == null && map.User(entry.File, date)?.MapFile.FirstDate > entry.MapDate;
 
         /// <summary>
         /// The security identifier the maps now give an entry's company. They can correct it, and give the old one to
@@ -467,7 +465,7 @@ namespace QuantConnect.DataProcessing
         /// that one was delivered under another ticker. A queued row gives a recovered entry Quiver's ticker, and an
         /// undecided one its latest label.
         /// </summary>
-        private void Merge(List<Entry> entries, QuiverEquityMap map)
+        private void Merge(List<Entry> entries, QuiverEquityMap map, DateTime tickerDate)
         {
             foreach (var entry in entries.Where(x => x.Undelivered).ToList())
             {
@@ -492,7 +490,7 @@ namespace QuantConnect.DataProcessing
                     var same = byId.TryGetValue(key.Id, out var entriesOfId) ? entriesOfId : byId[key.Id] = [];
                     var sid = same.Count == 0 ? null : Company(added, map)?.Sid;
                     // Quiver can send a row again under another ticker of its company
-                    entry = same.FirstOrDefault(x => sid != null ? CurrentSid(x, map) == sid : Company(x, map)?.Takes(key.Ticker, added.MapDate) == true)
+                    entry = same.FirstOrDefault(x => sid != null ? CurrentSid(x, map) == sid : Company(x, map) is { } company && (company.Takes(key.Ticker, added.MapDate) || company.Sid == map.User(key.Ticker, tickerDate)?.Sid))
                         // A file is named by its company's ticker of the day, which another company's row can have had
                         ?? same.FirstOrDefault(x => x.Recovered && (x.Ticker == key.Ticker || x.File == key.Ticker)
                             && (sid == null || Owner(x, map) is not { } owner || owner.Sid == sid));
@@ -522,14 +520,16 @@ namespace QuantConnect.DataProcessing
 
         /// <summary>
         /// Joins the entries of a row sent under two tickers of one company, once the maps tell. One whose ticker maps to
-        /// nothing on its date is the company's that took the ticker days later. Each output keeps its first day.
+        /// nothing on its date is the company's that took the ticker days later, or whose subscription reads both. Each
+        /// output keeps its first day.
         /// </summary>
         private void Join(List<Entry> entries, QuiverEquityMap map)
         {
             foreach (var same in entries.GroupBy(x => _identity(x.Row)).Where(x => x.Skip(1).Any()).ToList())
             {
                 var companies = same.Select(x => Company(x, map)).Where(x => x != null).ToList();
-                string Sid(Entry entry) => CurrentSid(entry, map) ?? (Company(entry, map) ?? companies.FirstOrDefault(x => x.Takes(entry.Ticker, entry.MapDate)))?.Sid;
+                string Sid(Entry entry) => CurrentSid(entry, map) ?? (Company(entry, map) ?? companies.FirstOrDefault(x => x.Takes(entry.Ticker, entry.MapDate) || x.Sid == Reader(entry)))?.Sid;
+                string Reader(Entry entry) => entry.TickerDate is { } date ? map.User(entry.File, date)?.Sid : null;
                 foreach (var company in same.GroupBy(Sid).Where(x => x.Key != null && x.Skip(1).Any()))
                 {
                     var kept = company.OrderBy(x => x.UniverseDate ?? DateTime.MaxValue).ThenBy(x => x.TickerDate ?? DateTime.MaxValue).First();
