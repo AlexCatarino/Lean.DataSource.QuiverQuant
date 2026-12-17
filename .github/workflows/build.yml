@@ -37,7 +37,8 @@ jobs:
           path: Lean
 
       - name: Move Lean
-        run: mv Lean ../Lean
+        # A self-hosted runner keeps the one of an earlier run
+        run: rm -rf ../Lean && mv Lean ../Lean
 
       - name: Run build and tests
         run: |
