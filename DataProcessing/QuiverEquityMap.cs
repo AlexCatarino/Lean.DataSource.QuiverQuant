@@ -206,6 +206,24 @@ namespace QuantConnect.DataProcessing
         public bool Used(string ticker) => MapFile.Any(x => x.MappedSymbol.Equals(ticker, StringComparison.OrdinalIgnoreCase));
 
         /// <summary>
+        /// Whether the equity took a ticker days after a date. A former ticker is no evidence: another company can have it.
+        /// </summary>
+        public bool Takes(string ticker, DateTime date)
+        {
+            var from = MapFile.FirstDate;
+            foreach (var row in MapFile)
+            {
+                if (from > MapFile.FirstDate && from > date && from <= date.AddDays(QuiverEquityMap.FormerTickerDays)
+                    && row.MappedSymbol.Equals(ticker, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                from = row.Date.AddDays(1);
+            }
+            return false;
+        }
+
+        /// <summary>
         /// The equity's last ticker
         /// </summary>
         public string LastTicker => MapFile.Last().MappedSymbol.ToUpperInvariant();
