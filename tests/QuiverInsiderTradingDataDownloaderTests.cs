@@ -605,6 +605,21 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.AreEqual(new[] { "20261214 00:00: Ann Poe, Bob Lee, Jane Doe, John Roe" }, received);
         }
 
+        [Test]
+        public void FilingUploadedWeeksLateIsPublishedOnce()
+        {
+            var uploads = new Dictionary<DateTime, string[]>();
+            uploads[new(2026, 11, 16)] = [Trade("Jane Doe", "2026-11-13", "2026-11-16T21:00:00.000", "2026-12-09T21:05:00.000")];
+            foreach (var day in new[] { "20261211", "20261212", "20261213" })
+            {
+                RunWindow(day, uploads);
+                Publish();
+            }
+
+            StringAssert.StartsWith("20261211,", Delivered("aapl.csv").Single());
+            Assert.AreEqual(1, DeliveredUniverse().Length);
+        }
+
         /// <summary>
         /// A run through the window <see cref="Program"/> fetches, with the configured look-back of 0
         /// </summary>

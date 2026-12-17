@@ -40,9 +40,10 @@ namespace QuantConnect.DataProcessing
 
         /// <summary>
         /// The fewest days a run fetches back from its processing date, whatever the configuration: a run that is
-        /// skipped or fails leaves its rows to a later run, which finds them only when its window reaches their day
+        /// skipped or fails leaves its rows to a later run, which finds them only when its window reaches their day. Quiver
+        /// has uploaded filings up to 23 days late.
         /// </summary>
-        public const int MinimumLookbackDays = 7;
+        public const int MinimumLookbackDays = 30;
 
         private static readonly List<char> _defunctDelimiters = new()
         {
