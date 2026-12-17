@@ -470,6 +470,28 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.IsEmpty(Days("ceco.csv", "buy,20200103"));
         }
 
+        [Test]
+        public void ClassShareNamedWithoutItsDotReachesItsCompany()
+        {
+            SetMaps("crd.a: 19980102,crda 20121231,crda 20501231,crd.a");
+            Run("20261208", ("CRDA", "buy,20261204"));
+            RunDaily("20261209", "20270120");
+
+            CollectionAssert.AreEqual(new[] { "20261209" }, Subscription("CRD.A", "buy,20261204"));
+            CollectionAssert.AreEqual(new[] { "20261209" }, Universe("CRDA", "buy,20261204"));
+            CollectionAssert.IsEmpty(Days("crda.csv", "buy,20261204"));
+        }
+
+        [Test]
+        public void TickerOfACompanyIsNotAnotherOnesClassShare()
+        {
+            SetMaps("crd.a: 19980102,crda 20121231,crda 20501231,crd.a", "crda: 20200102,crda 20501231,crda");
+            Run("20261208", ("CRDA", "buy,20261204"));
+
+            CollectionAssert.AreEqual(new[] { "20261209" }, Days("crda.csv", "buy,20261204"));
+            CollectionAssert.IsEmpty(Days("crd.a.csv", "buy,20261204"));
+        }
+
         [TestCase("none")]
         [TestCase("_")]
         [TestCase("wqlc")]
