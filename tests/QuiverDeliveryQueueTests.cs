@@ -162,24 +162,49 @@ namespace QuantConnect.DataLibrary.Tests
         [TestCase("ACHV QUIT", "ACHV QUIT", "none")]
         [TestCase("QUIT ACHV", "QUIT ACHV", "none")]
         [TestCase("ACHV QUIT", "QUIT", "_")]
-        public void RowRelabeledBeforeTheMapsLearnTheRenameIsJoinedWhenTheyDo(string first, string second, string lost)
+        // The company took the ticker more than 30 days after the row's date
+        [TestCase("ACHV", "QUIT", "none", "20261008")]
+        [TestCase("ACHV", "QUIT", "_", "20261008")]
+        [TestCase("ACHV", "QUIT", "_ achv", "20261008")]
+        [TestCase("QUIT", "ACHV", "none", "20261008")]
+        [TestCase("QUIT", "ACHV", "_", "20261008")]
+        [TestCase("ACHV QUIT", "ACHV QUIT", "none", "20261008")]
+        [TestCase("QUIT ACHV", "QUIT ACHV", "none", "20261008")]
+        [TestCase("ACHV QUIT", "QUIT", "_", "20261008")]
+        public void RowRelabeledBeforeTheMapsLearnTheRenameIsJoinedWhenTheyDo(string first, string second, string lost, string date = "20261124")
         {
-            static (string, string)[] Rows(string tickers) => [.. tickers.Split(' ').Select(x => (x, "buy,20261124"))];
+            (string, string)[] Rows(string tickers) => [.. tickers.Split(' ').Select(x => (x, $"buy,{date}"))];
             SetMaps("achv: 19980102,achv 20501231,achv");
             Run("20261125", Rows(first));
             Run("20261127", file => !lost.Split(' ').Any(file.StartsWith), Rows(second));
-            SetMaps("quit: 19980102,achv 20261110,achv 20501231,quit");
+            SetMaps("quit: 19980102,achv 20261109,achv 20501231,quit");
             Run("20261130", Rows("QUIT"));
 
-            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261124"));
+            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", $"buy,{date}"));
 
             // Past the days a run compares the files with the ledger
             RunDaily("20261201", "20270115");
 
-            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261124"));
+            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", $"buy,{date}"));
             // QUIT names no company yet
-            CollectionAssert.AreEqual(new[] { first == "QUIT" ? "20261128" : "20261126" }, Universe(null, "buy,20261124"));
-            Assert.AreEqual(1, Ledger("buy,20261124").Length);
+            CollectionAssert.AreEqual(new[] { first == "QUIT" ? "20261128" : "20261126" }, Universe(null, $"buy,{date}"));
+            Assert.AreEqual(1, Ledger($"buy,{date}").Length);
+        }
+
+        [Test]
+        public void DeliveredRowStaysWithACompanyThatTookItsTickerLongAfterItsDate()
+        {
+            SetMaps("achv: 19980102,achv 20501231,achv");
+            Run("20261125", ("QUIT", "buy,20261008"));
+            SetMaps("quit: 19980102,achv 20261109,achv 20501231,quit");
+            RunDaily("20261126", "20261130");
+            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261008"));
+
+            Run("20261201", ("ACHV", "buy,20261008"));
+            RunDaily("20261202", "20270115");
+
+            CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261008"));
+            CollectionAssert.AreEqual(new[] { "20261202" }, Universe(null, "buy,20261008"));
         }
 
         [Test]
