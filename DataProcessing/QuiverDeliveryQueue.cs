@@ -125,7 +125,7 @@ namespace QuantConnect.DataProcessing
             {
                 mapped |= entry.Sid != null || entry.Unmapped;
                 last = entry.LastDate > last ? entry.LastDate : last;
-                if (!entry.Complete)
+                if (!entry.Complete || entry.IsOpen || MovedFile(entry, map) != null)
                 {
                     ids.Add(_identity(entry.Row));
                 }
@@ -140,10 +140,13 @@ namespace QuantConnect.DataProcessing
 
             var cutoff = last == default ? DateTime.MinValue : new[] { last, tickerDate }.Min().AddDays(-ReconcileDays);
             var recent = ReadTickerRows(cutoff);
-            // The ledger's entries that may change: the others are only read
-            var entries = ReadLedger().Where(x => !x.Complete || x.IsOpen || x.LastDate >= cutoff || ids.Contains(_identity(x.Row)) || MovedFile(x, map) != null).ToList();
-            entries.ForEach(Confirm);
-            Recover(entries, recent, universeDates.Where(x => x >= cutoff), map);
+            var recentUniverses = universeDates.Where(x => x >= cutoff).ToList();
+            ids.UnionWith(recent.Select(x => _identity(x.Row)));
+            ids.UnionWith(recentUniverses.SelectMany(UniverseFile).Select(x => x.Id));
+            // The ledger's entries of the rows that may change: the others are only read
+            var entries = ReadLedger().Where(x => x.LastDate >= cutoff || ids.Contains(_identity(x.Row))).ToList();
+            Confirm(entries);
+            Recover(entries, recent, recentUniverses, map);
             Merge(entries, map);
             Join(entries, map);
 
@@ -154,9 +157,7 @@ namespace QuantConnect.DataProcessing
                 Log.Trace($"QuiverDeliveryQueue.Publish(): {tickerDate:yyyyMMdd} is delivered, {entries.Count(x => !x.Complete)} rows wait for the next run");
             }
 
-            var tickerRows = new Dictionary<string, (List<(DateTime Date, string Id)> Removed, List<string> Added)>();
-            (List<(DateTime Date, string Id)> Removed, List<string> Added) Changes(string ticker) =>
-                tickerRows.TryGetValue(ticker, out var changes) ? changes : tickerRows[ticker] = ([], []);
+            var left = new List<(string File, DateTime Date, string Id)>();
             var universeRows = new Dictionary<DateTime, List<string>>();
             void AddUniverseRow(Entry entry, QuiverIssuer issuer)
             {
@@ -171,26 +172,20 @@ namespace QuantConnect.DataProcessing
             {
                 var id = _identity(entry.Row);
                 var issuer = Company(entry, map);
-                if (entry.Movable && MovedFile(entry, map) is { } moved)
+                if (MovedFile(entry, map) is { } moved)
                 {
                     entry.Leave();
                     (entry.File, entry.TickerOpen) = (moved, Open.OnItsDay);
+                    // The file it moves to can hold a copy of that day already
+                    entry.Left.RemoveAll(x => x == (entry.File, entry.TickerDate.Value));
                 }
-                foreach (var (ticker, day) in entry.Left)
-                {
-                    Changes(ticker).Removed.Add((day, id));
-                }
-                if (entry.TickerOpen == Open.OnItsDay && !TickerFile(entry.File)[id].Contains(entry.TickerDate.Value))
-                {
-                    Changes(entry.File).Added.Add($"{entry.TickerDate:yyyyMMdd},{entry.Row}");
-                }
+                left.AddRange(entry.Left.Where(x => entry.Recorded || x.Ticker == entry.File).Select(x => (x.Ticker, x.Date, id)));
                 if (entry.UniverseOpen == Open.OnItsDay)
                 {
                     AddUniverseRow(entry, issuer);
                 }
                 if (!delivered && entry.TickerDate == null && map.FileTicker(entry.Ticker, issuer, tickerDate) is { } file)
                 {
-                    Changes(file).Added.Add($"{tickerDate:yyyyMMdd},{entry.Row}");
                     (entry.File, entry.TickerDate, entry.TickerOpen) = (file, tickerDate, Open.Yes);
                 }
                 if (!delivered && entry.UniverseDate == null && issuer != null)
@@ -205,21 +200,7 @@ namespace QuantConnect.DataProcessing
             try
             {
                 Directory.CreateDirectory(destinationFolder);
-                foreach (var (ticker, (removed, added)) in tickerRows)
-                {
-                    var name = $"{ticker.ToLowerInvariant()}.csv";
-                    var lines = ReadLines(Path.Combine(processedFolder, name));
-                    foreach (var (date, id) in removed)
-                    {
-                        // One copy: two companies can have the same content
-                        var index = lines.FindIndex(x => x.StartsWith($"{date:yyyyMMdd},", StringComparison.Ordinal) && _identity(x[9..]) == id);
-                        if (index >= 0)
-                        {
-                            lines.RemoveAt(index);
-                        }
-                    }
-                    File.WriteAllLines(Path.Combine(destinationFolder, name), lines.Concat(added).OrderBy(x => x.Split(',')[0], StringComparer.Ordinal));
-                }
+                WriteTickerFiles(entries, left);
                 foreach (var (date, rows) in universeRows)
                 {
                     var name = $"{date:yyyyMMdd}.csv";
@@ -250,6 +231,15 @@ namespace QuantConnect.DataProcessing
             map.Issuer(entry.Sid) ?? map.Find(entry.Ticker, entry.MapDate, entry.Labeled);
 
         /// <summary>
+        /// The company a recovered entry's file or universe row named on its day, null when the maps do not tell
+        /// </summary>
+        private static QuiverIssuer Owner(Entry entry, QuiverEquityMap map)
+        {
+            var ticker = entry.File ?? entry.Ticker;
+            return map.User(ticker, entry.TickerDate ?? entry.UniverseDate.Value) ?? (map.Issuer(entry.Sid) is { } issuer && issuer.Used(ticker) ? issuer : null);
+        }
+
+        /// <summary>
         /// The file a subscription to a delivered row's company reads on the row's day, when map files published since
         /// name the company or renamed it by then, null when that file holds the row. It keeps its day: live read it
         /// then, and a backtest with these maps reads the other file.
@@ -278,28 +268,80 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Closes what the delivered files hold of an entry's open outputs, and forgets what they lack. A row that was
+        /// Writes the ticker files that lack a row of an open entry, or still hold one that left. Two companies can have
+        /// the same content, one leaving the file the other moves to: a file holds one copy for each entry in it.
+        /// </summary>
+        private void WriteTickerFiles(List<Entry> entries, List<(string File, DateTime Date, string Id)> left)
+        {
+            var held = entries.Where(x => x.TickerDate != null).ToLookup(Key);
+            var leaving = left.ToLookup(x => x);
+            foreach (var file in held.Where(x => x.Any(y => y.TickerOpen != Open.No)).Select(x => x.Key).Union(left).GroupBy(x => x.File))
+            {
+                var name = $"{file.Key.ToLowerInvariant()}.csv";
+                var lines = ReadLines(Path.Combine(processedFolder, name));
+                var changed = false;
+                foreach (var key in file)
+                {
+                    var excess = Copies(key) - held[key].Count();
+                    foreach (var entry in held[key].Take(-excess))
+                    {
+                        lines.Add($"{key.Date:yyyyMMdd},{entry.Row}");
+                        changed = true;
+                    }
+                    for (var i = Math.Min(excess, leaving[key].Count()); i > 0; i--)
+                    {
+                        lines.RemoveAt(lines.FindIndex(x => x.StartsWith($"{key.Date:yyyyMMdd},", StringComparison.Ordinal) && _identity(x[9..]) == key.Id));
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    File.WriteAllLines(Path.Combine(destinationFolder, name), lines.OrderBy(x => x.Split(',')[0], StringComparer.Ordinal));
+                }
+            }
+        }
+
+        private (string File, DateTime Date, string Id) Key(Entry entry) => (entry.File, entry.TickerDate.Value, _identity(entry.Row));
+
+        /// <summary>
+        /// The times a delivered ticker file holds a row on a day
+        /// </summary>
+        private int Copies((string File, DateTime Date, string Id) key) => TickerFile(key.File)[key.Id].Count(x => x == key.Date);
+
+        /// <summary>
+        /// Closes what the delivered files hold of the entries' open outputs, and forgets what they lack. A row that was
         /// delivered before, or is history, is written again on its own day instead.
         /// </summary>
-        private void Confirm(Entry entry)
+        private void Confirm(List<Entry> entries)
         {
-            var id = _identity(entry.Row);
-            entry.Left.RemoveAll(x => !TickerFile(x.Ticker)[id].Contains(x.Date));
-            if (entry.TickerOpen != Open.No && TickerFile(entry.File)[id].Contains(entry.TickerDate.Value))
+            var held = entries.Where(x => x.TickerDate != null).ToLookup(Key);
+            foreach (var entry in entries)
             {
-                entry.TickerOpen = Open.No;
+                var id = _identity(entry.Row);
+                entry.Left.RemoveAll(x => Copies((x.Ticker, x.Date, id)) <= held[(x.Ticker, x.Date, id)].Count());
+                if (entry.UniverseOpen != Open.No && UniverseFile(entry.UniverseDate.Value).Contains((entry.Sid, id)))
+                {
+                    entry.UniverseOpen = Open.No;
+                }
+                if (entry.UniverseOpen == Open.Yes)
+                {
+                    (entry.UniverseDate, entry.UniverseOpen) = (null, Open.No);
+                }
             }
-            if (entry.UniverseOpen != Open.No && UniverseFile(entry.UniverseDate.Value).Contains((entry.Sid, id)))
+            foreach (var same in held.Where(x => x.Any(y => y.TickerOpen != Open.No)))
             {
-                entry.UniverseOpen = Open.No;
-            }
-            if (entry.TickerOpen == Open.Yes)
-            {
-                (entry.File, entry.TickerDate, entry.TickerOpen) = (null, null, Open.No);
-            }
-            if (entry.UniverseOpen == Open.Yes)
-            {
-                (entry.UniverseDate, entry.UniverseOpen) = (null, Open.No);
+                var copies = Copies(same.Key);
+                foreach (var entry in same.OrderBy(x => x.TickerOpen != Open.No))
+                {
+                    if (copies-- > 0)
+                    {
+                        entry.TickerOpen = Open.No;
+                    }
+                    else if (entry.TickerOpen == Open.Yes)
+                    {
+                        (entry.File, entry.TickerDate, entry.TickerOpen) = (null, null, Open.No);
+                    }
+                }
             }
         }
 
@@ -352,9 +394,10 @@ namespace QuantConnect.DataProcessing
                     && (company?.Ticker(date) == ticker || (x.Ticker == ticker && (company == null || reader == null || company.Sid == reader.Sid))));
                 if (entry == null)
                 {
-                    // Already delivered to the company, on another day
-                    if (reader != null && same.Any(x => x.TickerDate != null && Company(x, map)?.Sid == reader.Sid))
+                    // A second copy for a company that got the row on another day
+                    if (reader != null && same.FirstOrDefault(x => x.TickerDate != null && Company(x, map)?.Sid == reader.Sid) is { } first)
                     {
+                        first.Left.Add((ticker, date));
                         continue;
                     }
                     entry = Recovered(ticker, date, row);
@@ -413,10 +456,10 @@ namespace QuantConnect.DataProcessing
                     var same = byId.TryGetValue(key.Id, out var entriesOfId) ? entriesOfId : byId[key.Id] = [];
                     var sid = same.Count == 0 ? null : Company(added, map)?.Sid;
                     // Quiver can send a row again under another ticker of its company
-                    entry = same.FirstOrDefault(x => sid != null && (x.Sid ?? Company(x, map)?.Sid) == sid)
+                    entry = same.FirstOrDefault(x => sid != null ? (x.Sid ?? Company(x, map)?.Sid) == sid : Company(x, map)?.Used(key.Ticker) == true)
                         // A file is named by its company's ticker of the day, which another company's row can have had
                         ?? same.FirstOrDefault(x => x.Recovered && (x.Ticker == key.Ticker || x.File == key.Ticker)
-                            && (sid == null || x.TickerDate is not { } date || map.User(x.File, date) is not { } reader || reader.Sid == sid));
+                            && (sid == null || Owner(x, map) is not { } owner || owner.Sid == sid));
                     if (entry == null)
                     {
                         entries.Add(added);
@@ -424,7 +467,7 @@ namespace QuantConnect.DataProcessing
                         continue;
                     }
                     Drop(added);
-                    if (!entry.Recovered)
+                    if (!entry.Recovered || (sid == null && entry.Sid == null && Company(entry, map) != null))
                     {
                         continue;
                     }
@@ -439,13 +482,16 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Joins the entries of a row that a store without map files published under two tickers of one company
+        /// Joins the entries of a row sent under two tickers of one company, once the maps tell. One whose ticker maps to
+        /// nothing on its date is the company's that used the ticker at another time.
         /// </summary>
         private void Join(List<Entry> entries, QuiverEquityMap map)
         {
             foreach (var same in entries.GroupBy(x => _identity(x.Row)).Where(x => x.Skip(1).Any()).ToList())
             {
-                foreach (var company in same.GroupBy(x => x.Sid ?? Company(x, map)?.Sid).Where(x => x.Key != null && x.Skip(1).Any()))
+                var companies = same.Select(x => Company(x, map)).Where(x => x != null).ToList();
+                string Sid(Entry entry) => entry.Sid ?? (Company(entry, map) ?? companies.FirstOrDefault(x => x.Used(entry.Ticker)))?.Sid;
+                foreach (var company in same.GroupBy(Sid).Where(x => x.Key != null && x.Skip(1).Any()))
                 {
                     var kept = company.OrderBy(x => x.UniverseDate ?? DateTime.MaxValue).ThenBy(x => x.TickerDate ?? DateTime.MaxValue).First();
                     foreach (var other in company.Where(x => x != kept && x.UniverseDate == null).ToList())
@@ -460,6 +506,10 @@ namespace QuantConnect.DataProcessing
                             {
                                 other.Leave();
                             }
+                        }
+                        if (Company(kept, map) == null)
+                        {
+                            (kept.Ticker, kept.MapDate, kept.Labeled, kept.Recovered) = (other.Ticker, other.MapDate, other.Labeled, other.Recovered);
                         }
                         kept.Left.AddRange(other.Left);
                         entries.Remove(other);
@@ -695,10 +745,10 @@ namespace QuantConnect.DataProcessing
             public bool Undelivered => TickerDate == null && UniverseDate == null;
 
             /// <summary>
-            /// Whether a delivered ledger has it in its file. Moved before, a publication that loses the new file and the
-            /// ledger would leave no trace of its day.
+            /// Whether a delivered ledger has its day for good. The file it moved from keeps it until then: a publication
+            /// that loses the new file and the ledger would leave no trace of its day.
             /// </summary>
-            public bool Movable { get; private init; }
+            public bool Recorded { get; private init; }
 
             public DateTime LastDate => new[] { TickerDate ?? default, UniverseDate ?? default }.Max();
 
@@ -734,7 +784,7 @@ namespace QuantConnect.DataProcessing
                     Labeled = ParseDate(parts[2]),
                     Recovered = parts[3].Contains('R'),
                     Unmapped = parts[3].Contains('N'),
-                    Movable = !parts[3].Contains('T') && !parts[3].Contains('t'),
+                    Recorded = ParseDate(parts[5]) != null && !parts[3].Contains('T'),
                     TickerOpen = parts[3].Contains('T') ? Open.Yes : parts[3].Contains('t') ? Open.OnItsDay : Open.No,
                     UniverseOpen = parts[3].Contains('U') ? Open.Yes : parts[3].Contains('u') ? Open.OnItsDay : Open.No,
                     Sid = parts[4].Length > 0 ? parts[4] : null,
