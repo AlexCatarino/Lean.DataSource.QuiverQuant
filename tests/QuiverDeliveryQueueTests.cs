@@ -157,6 +157,8 @@ namespace QuantConnect.DataLibrary.Tests
         [TestCase("ACHV", "QUIT", "none")]
         [TestCase("ACHV", "QUIT", "_")]
         [TestCase("ACHV", "QUIT", "_ achv")]
+        [TestCase("QUIT", "ACHV", "none")]
+        [TestCase("QUIT", "ACHV", "_")]
         [TestCase("ACHV QUIT", "ACHV QUIT", "none")]
         [TestCase("QUIT ACHV", "QUIT ACHV", "none")]
         [TestCase("ACHV QUIT", "QUIT", "_")]
@@ -175,7 +177,8 @@ namespace QuantConnect.DataLibrary.Tests
             RunDaily("20261201", "20270115");
 
             CollectionAssert.AreEqual(new[] { "20261126" }, Subscription("QUIT", "buy,20261124"));
-            CollectionAssert.AreEqual(new[] { "20261126" }, Universe(null, "buy,20261124"));
+            // QUIT names no company yet
+            CollectionAssert.AreEqual(new[] { first == "QUIT" ? "20261128" : "20261126" }, Universe(null, "buy,20261124"));
             Assert.AreEqual(1, Ledger("buy,20261124").Length);
         }
 
@@ -411,6 +414,25 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.AreEqual(new[] { "20260808" }, Days("dmc.csv", "buy,20260806"));
             CollectionAssert.IsEmpty(Days("dss.csv", "buy,20260806"));
             CollectionAssert.AreEqual(nextUser == null ? [] : new[] { "20260809" }, Universe(sid, "buy,20260806"));
+        }
+
+        [TestCase("DSS", "DMC", "none")]
+        [TestCase("DMC", "DSS", "none")]
+        [TestCase("DSS", "DMC", "_")]
+        [TestCase("DMC", "DSS", "_")]
+        public void SameContentAsACompanyThatLeftTheTickerLongAgoStaysApart(string first, string second, string lost)
+        {
+            SetMaps("dss: 19980102,dmc 20110801,dmc 20501231,dss");
+            Run("20260807", file => !file.StartsWith(lost), (first, "buy,20260806"), (second, "buy,20260806"));
+            Run("20260808", (first, "buy,20260806"), (second, "buy,20260806"));
+            Run("20260810", (first, "buy,20260806"), (second, "buy,20260806"));
+            SetMaps("dss: 19980102,dmc 20110801,dmc 20501231,dss", "fdp: 19980102,fdp 20260626,fdp 20501231,dmc");
+            RunDaily("20261130", "20270110");
+
+            CollectionAssert.AreEqual(new[] { "20260808" }, Subscription("DSS", "buy,20260806"));
+            CollectionAssert.AreEqual(new[] { "20260808" }, Subscription("DMC", "buy,20260806"));
+            Assert.AreEqual(1, Universe("DMC", "buy,20260806").Length);
+            CollectionAssert.AreEqual(new[] { "20261201" }, Universe("FDP", "buy,20260806"));
         }
 
         [Test]
