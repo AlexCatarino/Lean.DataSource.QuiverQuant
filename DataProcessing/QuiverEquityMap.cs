@@ -141,18 +141,33 @@ namespace QuantConnect.DataProcessing
 
         /// <summary>
         /// The ticker whose file holds a row dated on a day: the one its company's subscription reads then, null once
-        /// the company is delisted. The file of an unmapped row's own ticker, null when another company's subscription
-        /// reads it: one reads its first ticker's file before its listing too.
+        /// the company is delisted, and on a day another company reads it too. The file of an unmapped row's own ticker,
+        /// null when a company's subscription reads it.
         /// </summary>
         public string FileTicker(string ticker, QuiverIssuer issuer, DateTime date)
         {
             if (issuer != null)
             {
-                return issuer.Ticker(date);
+                return IsHandoff(issuer, date) ? null : issuer.Ticker(date);
             }
             ticker = ticker.ToUpperInvariant();
-            return Available && _index.Uses.TryGetValue(ticker, out var uses) && uses.Any(x => x.Issuer.Ticker(date) == ticker) ? null : ticker;
+            return Readers(ticker, date).Any() ? null : ticker;
         }
+
+        /// <summary>
+        /// The companies whose subscription reads a file's row of a day: those with its ticker, the one that left it the
+        /// day before, and one listed later under it as its first
+        /// </summary>
+        public IEnumerable<QuiverIssuer> Readers(string ticker, DateTime date) =>
+            Available && _index.Uses.TryGetValue(ticker, out var uses)
+                ? uses.Select(x => x.Issuer).Where(x => x.Ticker(date) == ticker || x.Ticker(date.AddDays(-1)) == ticker)
+                : [];
+
+        /// <summary>
+        /// Whether an issuer takes its ticker of a day from one that had it the day before and still reads its file
+        /// </summary>
+        public bool IsHandoff(QuiverIssuer issuer, DateTime date) =>
+            issuer.Ticker(date) is { } ticker && Readers(ticker, date).Any(x => x.Sid != issuer.Sid && x.MapFile.FirstDate < date && x.Ticker(date) is { } next && next != ticker);
 
         /// <summary>
         /// The issuer of a security identifier, null when no map file has it

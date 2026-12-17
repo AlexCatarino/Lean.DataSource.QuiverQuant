@@ -34,9 +34,11 @@ namespace QuantConnect.DataProcessing
     /// <param name="processedFolder">The folder of the delivered files</param>
     /// <param name="rowDate">The date a row carries of its own: the advice, action, filing or trade</param>
     /// <param name="identity">What identifies a row when Quiver re-uploads it, the whole row by default</param>
+    /// <param name="isOldLayout">Whether a row has an older layout than the dataset's, by default one without a date</param>
     /// <remarks>Rows are a ticker file's line without its first column, the day it becomes available, and a
     /// universe file's line without its first two columns, the security and its ticker.</remarks>
-    public class QuiverDeliveryQueue(string destinationFolder, string processedFolder, Func<string, DateTime?> rowDate, Func<string, string> identity = null)
+    public class QuiverDeliveryQueue(string destinationFolder, string processedFolder, Func<string, DateTime?> rowDate, Func<string, string> identity = null,
+        Func<string, bool> isOldLayout = null)
     {
         /// <summary>
         /// The start of the ledger's file names, one per year of the rows' dates so a run rewrites few: no ticker file,
@@ -50,6 +52,7 @@ namespace QuantConnect.DataProcessing
         public const int ReconcileDays = 30;
 
         private readonly Func<string, string> _identity = identity ?? (x => x);
+        private readonly Func<string, bool> _isOldLayout = isOldLayout ?? (x => rowDate(x) == null);
         private readonly Dictionary<(string Ticker, string Id), Entry> _added = [];
         private readonly HashSet<(string File, string Line)> _dropped = [];
         private readonly Dictionary<string, ILookup<string, DateTime>> _tickerFiles = [];
@@ -146,12 +149,15 @@ namespace QuantConnect.DataProcessing
             var cutoff = last == default ? DateTime.MinValue : new[] { last, tickerDate }.Min().AddDays(-ReconcileDays);
             var recent = ReadTickerRows(cutoff);
             // Rows written before they carried their own date look alike: a company's equal filings are not copies
-            if (recent.FirstOrDefault(x => rowDate(x.Row) == null) is { Row: not null } old)
+            var recentUniverses = universeDates.Where(x => x >= cutoff).ToList();
+            var old = recent.Select(x => (File: x.Ticker, x.Row))
+                .Concat(from date in recentUniverses from line in ReadLines(UniversePath(date)) let parts = line.Split(',', 3) where parts.Length == 3 select (File: $"universe {date:yyyyMMdd}", Row: parts[2]))
+                .FirstOrDefault(x => _isOldLayout(x.Row));
+            if (old.Row != null)
             {
-                Log.Error($"QuiverDeliveryQueue.Publish(): {old.Ticker} has a row without its own date, '{old.Date:yyyyMMdd},{old.Row}': reprocess the dataset's history first");
+                Log.Error($"QuiverDeliveryQueue.Publish(): {old.File} has a row of an older layout, '{old.Row}': reprocess the dataset's history first");
                 return false;
             }
-            var recentUniverses = universeDates.Where(x => x >= cutoff).ToList();
             ids.UnionWith(recent.Select(x => _identity(x.Row)));
             ids.UnionWith(recentUniverses.SelectMany(UniverseFile).Select(x => x.Id));
             // The ledger's entries of the rows that may change: the others are only read
@@ -182,7 +188,6 @@ namespace QuantConnect.DataProcessing
             foreach (var entry in entries)
             {
                 var id = _identity(entry.Row);
-                var issuer = Company(entry, map);
                 if (Exposed(entry, map))
                 {
                     entry.Leave();
@@ -200,15 +205,17 @@ namespace QuantConnect.DataProcessing
                 left.AddRange(entry.Left.Where(x => entry.Recorded || entry.TickerDate == null || entry.TickerOpen == Open.No || x.Ticker == entry.File).Select(x => (x.Ticker, x.Date, id)));
                 if (entry.UniverseOpen == Open.OnItsDay)
                 {
-                    AddUniverseRow(entry, issuer);
+                    AddUniverseRow(entry, Company(entry, map));
                 }
+                // Maps can have changed since the output it has
+                var issuer = Current(entry, map);
                 if (!delivered && entry.TickerDate == null && map.FileTicker(entry.Ticker, issuer, tickerDate) is { } file)
                 {
                     (entry.File, entry.TickerDate, entry.TickerOpen) = (file, tickerDate, Open.Yes);
                 }
                 if (!delivered && entry.UniverseDate == null && issuer != null)
                 {
-                    entry.Sid ??= issuer.Sid;
+                    entry.Sid = issuer.Sid;
                     (entry.UniverseDate, entry.UniverseOpen) = (universeDate, Open.Yes);
                     AddUniverseRow(entry, issuer);
                 }
@@ -252,22 +259,34 @@ namespace QuantConnect.DataProcessing
         /// Whether a row of no known company is in a file that maps published since give to one listed after the row's date
         /// </summary>
         private static bool Exposed(Entry entry, QuiverEquityMap map) =>
-            entry is { Sid: null, TickerDate: { } date } && Company(entry, map) == null && map.User(entry.File, date)?.MapFile.FirstDate > entry.MapDate;
+            entry is { Sid: null, TickerDate: { } date } && Company(entry, map) == null && map.Readers(entry.File, date).Any(x => x.MapFile.FirstDate > entry.MapDate);
 
         /// <summary>
-        /// The security identifier the maps now give an entry's company. They can correct it, and give the old one to
-        /// another company: the one its ticker names and that reads its file is the row's.
+        /// An entry's company by the current maps. They can correct its security identifier, and give the old one to
+        /// another company: then it is the one its ticker names.
         /// </summary>
-        private static string CurrentSid(Entry entry, QuiverEquityMap map)
+        private static QuiverIssuer Current(Entry entry, QuiverEquityMap map)
         {
             var issuer = map.Issuer(entry.Sid);
             var named = map.Find(entry.Ticker, entry.MapDate, entry.Labeled);
-            if (issuer != null && named != null && entry is { File: not null, TickerDate: { } date } && map.User(entry.File, date)?.Sid == named.Sid)
+            if (issuer == null || named == null || issuer.Sid == named.Sid)
             {
-                return named.Sid;
+                return issuer ?? named;
             }
-            return (issuer ?? named)?.Sid ?? entry.Sid;
+            // The one that reads its file, or had the ticker on the row's date when the other did not
+            var corrected = (entry is { File: not null, TickerDate: { } date } && map.User(entry.File, date)?.Sid == named.Sid)
+                || IsSame(entry, issuer, named)
+                || (!entry.Recovered && issuer.Ticker(entry.MapDate) != entry.Ticker && map.User(entry.Ticker, entry.MapDate)?.Sid == named.Sid);
+            return corrected ? named : issuer;
         }
+
+        private static string CurrentSid(Entry entry, QuiverEquityMap map) => Current(entry, map)?.Sid ?? entry.Sid;
+
+        /// <summary>
+        /// Whether two issuers are one company to a delivered row: maps can list it under two identifiers, with one ticker
+        /// </summary>
+        private static bool IsSame(Entry entry, QuiverIssuer issuer, QuiverIssuer other) => issuer.Sid == other.Sid
+            || ((entry.TickerDate ?? entry.UniverseDate) is { } date && issuer.Ticker(date) is { } ticker && ticker == other.Ticker(date));
 
         /// <summary>
         /// The company a recovered entry's file or universe row named on its day, null when the maps do not tell
@@ -286,7 +305,7 @@ namespace QuantConnect.DataProcessing
         private static string MovedFile(Entry entry, QuiverEquityMap map)
         {
             if (entry.TickerDate is not { } date || (entry.Sid == null ? Company(entry, map) : map.Issuer(entry.Sid)) is not { } issuer
-                || issuer.Ticker(date) is not { } ticker || entry.File == ticker)
+                || issuer.Ticker(map.IsHandoff(issuer, date) ? date.AddDays(-1) : date) is not { } ticker || entry.File == ticker)
             {
                 return null;
             }
@@ -295,7 +314,7 @@ namespace QuantConnect.DataProcessing
                 return ticker;
             }
             var named = map.Find(entry.Ticker, entry.MapDate, entry.Labeled);
-            if (named?.Sid == entry.Sid)
+            if (named != null && IsSame(entry, issuer, named))
             {
                 return ticker;
             }
@@ -381,6 +400,11 @@ namespace QuantConnect.DataProcessing
                         (entry.File, entry.TickerDate, entry.TickerOpen) = (null, null, Open.No);
                     }
                 }
+            }
+            // A company none of whose outputs arrived is found again: the maps can have changed since
+            foreach (var entry in entries.Where(x => x.Undelivered))
+            {
+                entry.Sid = null;
             }
         }
 
@@ -488,9 +512,10 @@ namespace QuantConnect.DataProcessing
                 if (!known.TryGetValue(key, out var entry))
                 {
                     var same = byId.TryGetValue(key.Id, out var entriesOfId) ? entriesOfId : byId[key.Id] = [];
-                    var sid = same.Count == 0 ? null : Company(added, map)?.Sid;
+                    var issuer = same.Count == 0 ? null : Company(added, map);
+                    var sid = issuer?.Sid;
                     // Quiver can send a row again under another ticker of its company
-                    entry = same.FirstOrDefault(x => sid != null ? CurrentSid(x, map) == sid : Company(x, map) is { } company && (company.Takes(key.Ticker, added.MapDate) || company.Sid == map.User(key.Ticker, tickerDate)?.Sid))
+                    entry = same.FirstOrDefault(x => sid != null ? CurrentSid(x, map) == sid || (Current(x, map) is { } current && IsSame(x, current, issuer)) : Company(x, map) is { } company && (company.Takes(key.Ticker, added.MapDate) || company.Sid == map.User(key.Ticker, tickerDate)?.Sid))
                         // A file is named by its company's ticker of the day, which another company's row can have had
                         ?? same.FirstOrDefault(x => x.Recovered && (x.Ticker == key.Ticker || x.File == key.Ticker)
                             && (sid == null || Owner(x, map) is not { } owner || owner.Sid == sid));
