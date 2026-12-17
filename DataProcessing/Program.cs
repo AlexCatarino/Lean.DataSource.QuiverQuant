@@ -112,7 +112,7 @@ namespace QuantConnect.DataProcessing
                 {
                     RunDownloader(
                         QuiverCongressDataDownloader.VendorDataName,
-                        () => new QuiverCongressDataDownloader(destinationDirectory),
+                        () => new QuiverCongressDataDownloader(destinationDirectory, processedDataDirectory),
                         instance => instance.Run());
                     break;
                 }

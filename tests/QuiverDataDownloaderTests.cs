@@ -37,7 +37,7 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void BulkDownloaderThrowsOnRejectedToken()
         {
-            using var downloader = new QuiverCongressDataDownloader(Directory, "invalid-token");
+            using var downloader = new QuiverCongressDataDownloader(Directory, Directory, "invalid-token");
             Assert.Throws<UnauthorizedAccessException>(() => downloader.Run());
         }
 
