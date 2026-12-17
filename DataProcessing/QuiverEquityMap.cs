@@ -91,7 +91,14 @@ namespace QuantConnect.DataProcessing
         /// <param name="ticker">The ticker the row names its company by</param>
         /// <param name="date">The row's own date</param>
         /// <param name="labeled">When Quiver last labeled the row, where it relabels past rows with later tickers</param>
-        public QuiverIssuer Find(string ticker, DateTime date, DateTime? labeled = null)
+        public QuiverIssuer Find(string ticker, DateTime date, DateTime? labeled = null) =>
+            FindExact(ticker, date, labeled)
+            // Quiver names class shares without the dot, as CRDA for CRD.A
+            ?? (Available && _index.Classes.TryGetValue(ticker.ToUpperInvariant(), out var classes)
+                ? classes.Select(x => FindExact(x, date, labeled)).FirstOrDefault(x => x != null)
+                : null);
+
+        private QuiverIssuer FindExact(string ticker, DateTime date, DateTime? labeled)
         {
             if (User(ticker, date) is { } user)
             {
@@ -158,6 +165,8 @@ namespace QuantConnect.DataProcessing
         {
             public Dictionary<string, List<Use>> Uses { get; } = [];
             public Dictionary<string, QuiverIssuer> BySid { get; } = [];
+            // The dotted tickers, by their spelling without the dot
+            public Dictionary<string, SortedSet<string>> Classes { get; } = [];
             public MapFileResolver Resolver { get; }
 
             public Index(MapFileResolver resolver)
@@ -182,6 +191,15 @@ namespace QuantConnect.DataProcessing
                             Uses[ticker] = uses = [];
                         }
                         uses.Add(new(issuer, from, row.Date));
+                        if (ticker.Contains('.'))
+                        {
+                            var name = ticker.Replace(".", string.Empty);
+                            if (!Classes.TryGetValue(name, out var classes))
+                            {
+                                Classes[name] = classes = [];
+                            }
+                            classes.Add(ticker);
+                        }
                         from = row.Date.AddDays(1);
                     }
                 }
