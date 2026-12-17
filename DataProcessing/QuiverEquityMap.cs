@@ -211,13 +211,16 @@ namespace QuantConnect.DataProcessing
         public bool Takes(string ticker, DateTime date)
         {
             var from = MapFile.FirstDate;
+            string previous = null;
             foreach (var row in MapFile)
             {
-                if (from > MapFile.FirstDate && from > date && from <= date.AddDays(QuiverEquityMap.FormerTickerDays)
+                var renamed = previous != null && !row.MappedSymbol.Equals(previous, StringComparison.OrdinalIgnoreCase);
+                if (renamed && from > date && from <= date.AddDays(QuiverEquityMap.FormerTickerDays)
                     && row.MappedSymbol.Equals(ticker, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
+                previous = row.MappedSymbol;
                 from = row.Date.AddDays(1);
             }
             return false;
