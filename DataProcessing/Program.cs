@@ -53,23 +53,8 @@ namespace QuantConnect.DataProcessing
                     RunDownloader(
                         QuiverCNBCDataDownloader.VendorDataName,
                         () => new QuiverCNBCDataDownloader(destinationDirectory, processedDataDirectory),
-                        instance =>
-                        {
-                            for (var date = processingStartDate; date <= processingDate; date = date.AddDays(1))
-                            {
-                                if (!instance.Run(date))
-                                {
-                                    Log.Error($"QuantConnect.DataProcessing.Program.Main(): Failed to download/process " +
-                                        $"{VendorName} {QuiverCNBCDataDownloader.VendorDataName} data for date: {date:yyyy-MM-dd}");
-                                }
-                            }
-                            if (!instance.Flush())
-                            {
-                                return false;
-                            }
-                            instance.ProcessUniverse();
-                            return true;
-                        });
+                        // Rows become available from the start of the next UTC day, the first universe file live has not read
+                        instance => instance.RunWindow(processingDate, processingDateLookback, () => DateTime.UtcNow.Date.AddDays(1)));
                     break;
                 }
 
